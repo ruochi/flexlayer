@@ -90,29 +90,297 @@ const grilleBox = (side: -1 | 1) => ({
 })
 const grilles = ([-1, 1] as const).map((side) => grilleBox(side))
 
-// 扬声器孔直接开在顶壳上：孔圈追加到机身外轮廓的同一条 path 里，
-// `fill-rule="evenodd"` 把每个孔都变成真正的洞，斜视角能看到孔壁。
-// 单独抬一块「穿孔板」会让金属反射在矩形边界处断开，看起来像贴了块不同色的补丁。
-function grilleHoles(w: number, h: number, ox = 0, oy = 0) {
-  // 镜头下约 0.6 px / 单位，孔径和孔距都得够大，否则孔在屏幕上一像素宽、
-  // 采出来是一片条纹而不是孔。
+// 扬声器孔直接开在顶壳上：与一体成型铝底座顶面同一批三角化，
+// 每个孔都带真实的圆柱孔壁，斜视角能看到铝质孔壁与底下的黑腔。
+function grilleHoleCenters(w: number, h: number, ox = 0, oy = 0) {
   const step = 9
   const holeRadius = 2.75
-  let d = ''
-  for (let gy = step / 2; gy < h; gy += step) {
-    for (let gx = step / 2; gx < w; gx += step) {
-      const cx = ox + gx + holeRadius
-      const cy = oy + gy + holeRadius
-      d += `M ${cx.toFixed(2)} ${(cy - holeRadius).toFixed(2)} a ${holeRadius} ${holeRadius} 0 1 0 0 ${(2 * holeRadius).toFixed(2)} a ${holeRadius} ${holeRadius} 0 1 0 0 ${(-2 * holeRadius).toFixed(2)} Z `
+  const cols = Math.max(1, Math.floor((w - 2 * holeRadius) / step) + 1)
+  const rows = Math.max(1, Math.floor((h - 2 * holeRadius) / step) + 1)
+  const x0 = ox + (w - ((cols - 1) * step + 2 * holeRadius)) / 2 + holeRadius
+  const y0 = oy + (h - ((rows - 1) * step + 2 * holeRadius)) / 2 + holeRadius
+  const holes: Array<[number, number]> = []
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) holes.push([x0 + c * step, y0 + r * step])
+  }
+  return { holes, holeRadius }
+}
+
+// 前沿指槽：掀盖时手指伸进去的 CNC 浅弧槽，开在机身正前沿（y = D）。
+// 真机是一整块铝铣出来的连续曲面：下唇沿前壁柔和下探成浅 U 形 90° 折棱（不断开一体前壁），
+// 往掌托方向以 S 形三次曲面平滑回升并以 G1 零曲率切入顶面，既吃满顶光形成丝滑亮带，又彻底消除贴片锯齿。
+const SCOOP = { w: 124, d: 10.2, rise: 6.8, edge: 16 }
+// 底壳四角低矮硅胶脚垫高度（约 1.2mm），让一体铝机身自然悬出底部接触暗缝
+const FOOT_H = 3.2
+const FOOT_R = 25
+const FOOT_INSET = 66
+
+const unibodyBase = (() => {
+  const pos: number[] = []
+  const nrm: number[] = []
+  const idx: number[] = []
+
+  const pushVert = (x: number, y: number, z: number, nx: number, ny: number, nz: number) => {
+    const id = pos.length / 3
+    pos.push(x, y, z)
+    nrm.push(nx, ny, nz)
+    return id
+  }
+
+  const pushTriOutward = (a: number, b: number, c: number, refNx: number, refNy: number, refNz: number) => {
+    const ax = pos[a * 3]!, ay = pos[a * 3 + 1]!, az = pos[a * 3 + 2]!
+    const ux = pos[b * 3]! - ax, uy = pos[b * 3 + 1]! - ay, uz = pos[b * 3 + 2]! - az
+    const vx = pos[c * 3]! - ax, vy = pos[c * 3 + 1]! - ay, vz = pos[c * 3 + 2]! - az
+    const cx = uy * vz - uz * vy
+    const cy = uz * vx - ux * vz
+    const cz = ux * vy - uy * vx
+    if (cx * refNx + cy * refNy + cz * refNz >= 0) {
+      idx.push(a, b, c)
+    } else {
+      idx.push(a, c, b)
     }
   }
-  return d
-}
-// 机身外轮廓 + 两片扬声器孔，一次挤出：顶壳是完整的一片铝。
-const grilleHolePath = grilles
-  .map((g) => grilleHoles(g.w, g.h, g.x, g.y))
-  .join('')
-const deckPath = roundRect(W, D, CORNER) + grilleHolePath
+
+  const scoopW = SCOOP.w + 2 * SCOOP.edge
+  const sx0 = (W - scoopW) / 2
+  const sx1 = sx0 + scoopW
+  const ew = SCOOP.edge
+  const scoopD = SCOOP.d
+  const scoopH = SCOOP.rise
+  const NX = 64
+  const NV = 18
+
+  // 水平包络 p(x) 及其导数 dp/dx：两端肩部 C1 平滑过渡，与左右直边前唇零折角衔接
+  const scoopProfile = (x: number): [number, number] => {
+    if (x <= sx0 || x >= sx1) return [0, 0]
+    if (x < sx0 + ew) {
+      const u = (x - sx0) / ew
+      return [u * u * (3 - 2 * u), (6 * u * (1 - u)) / ew]
+    }
+    if (x > sx1 - ew) {
+      const u = (sx1 - x) / ew
+      return [u * u * (3 - 2 * u), -(6 * u * (1 - u)) / ew]
+    }
+    return [1, 0]
+  }
+
+  const xs: number[] = []
+  for (let i = 0; i <= NX; i++) xs.push(sx0 + (scoopW * i) / NX)
+
+  const CORNER_SEG = 24
+  const arcPts = (cx: number, cy: number, a0: number, a1: number, includeStart: boolean, includeEnd: boolean) => {
+    const out: Array<{ x: number; y: number; nx: number; ny: number }> = []
+    for (let i = 0; i <= CORNER_SEG; i++) {
+      if (i === 0 && !includeStart) continue
+      if (i === CORNER_SEG && !includeEnd) continue
+      const a = a0 + ((a1 - a0) * i) / CORNER_SEG
+      const ca = Math.cos(a)
+      const sa = Math.sin(a)
+      out.push({ x: cx + CORNER * ca, y: cy + CORNER * sa, nx: ca, ny: sa })
+    }
+    return out
+  }
+
+  // 1) 顶盖平面（z = +TOP, N = (0, 0, +1)）：前缘在 [sx0, sx1] 内收为指槽后边界，同时切出两侧扬声器圆孔
+  const topContour: THREE.Vector2[] = []
+  for (const p of arcPts(CORNER, -D + CORNER, -Math.PI, -Math.PI / 2, true, true)) {
+    topContour.push(new THREE.Vector2(p.x, p.y))
+  }
+  // 跳过 i=0 与 i=NX? 不跳过：sx0 与 sx1 落在 -D 直边上，正好作为内收弧线的起止锚点
+  for (let i = 0; i <= NX; i++) {
+    const x = xs[i]!
+    const [p] = scoopProfile(x)
+    topContour.push(new THREE.Vector2(x, -D + scoopD * p))
+  }
+  for (const p of arcPts(W - CORNER, -D + CORNER, -Math.PI / 2, 0, true, true)) {
+    topContour.push(new THREE.Vector2(p.x, p.y))
+  }
+  for (const p of arcPts(W - CORNER, -CORNER, 0, Math.PI / 2, true, true)) {
+    topContour.push(new THREE.Vector2(p.x, p.y))
+  }
+  for (const p of arcPts(CORNER, -CORNER, Math.PI / 2, Math.PI, true, true)) {
+    topContour.push(new THREE.Vector2(p.x, p.y))
+  }
+
+  const HOLE_SEG = 12
+  const holeContours: THREE.Vector2[][] = []
+  const allHoles: Array<{ cx: number; cy: number; r: number }> = []
+  for (const g of grilles) {
+    const { holes, holeRadius } = grilleHoleCenters(g.w, g.h, g.x, g.y)
+    for (const [hx, hySvg] of holes) {
+      const hy = -hySvg
+      allHoles.push({ cx: hx, cy: hy, r: holeRadius })
+      const ring: THREE.Vector2[] = []
+      for (let s = 0; s < HOLE_SEG; s++) {
+        const a = -(s / HOLE_SEG) * Math.PI * 2
+        ring.push(new THREE.Vector2(hx + holeRadius * Math.cos(a), hy + holeRadius * Math.sin(a)))
+      }
+      holeContours.push(ring)
+    }
+  }
+
+  const topFaces = THREE.ShapeUtils.triangulateShape(topContour, holeContours)
+  const topVertBase = pos.length / 3
+  for (const v of topContour) pushVert(v.x, v.y, TOP, 0, 0, 1)
+  for (const h of holeContours) {
+    for (const v of h) pushVert(v.x, v.y, TOP, 0, 0, 1)
+  }
+  for (const tri of topFaces) {
+    pushTriOutward(topVertBase + tri[0]!, topVertBase + tri[1]!, topVertBase + tri[2]!, 0, 0, 1)
+  }
+
+  // 扬声器孔圆柱内壁（z 从 TOP - 2.6 到 TOP，法线指向孔心）
+  const HOLE_Z0 = TOP - 2.6
+  for (const h of allHoles) {
+    const ringStart = pos.length / 3
+    for (let s = 0; s < HOLE_SEG; s++) {
+      const a = (s / HOLE_SEG) * Math.PI * 2
+      const ca = Math.cos(a)
+      const sa = Math.sin(a)
+      pushVert(h.cx + h.r * ca, h.cy + h.r * sa, HOLE_Z0, -ca, -sa, 0)
+      pushVert(h.cx + h.r * ca, h.cy + h.r * sa, TOP, -ca, -sa, 0)
+    }
+    for (let s = 0; s < HOLE_SEG; s++) {
+      const n = (s + 1) % HOLE_SEG
+      const b0 = ringStart + s * 2
+      const t0 = b0 + 1
+      const b1 = ringStart + n * 2
+      const t1 = b1 + 1
+      const aMid = ((s + 0.5) / HOLE_SEG) * Math.PI * 2
+      pushTriOutward(b0, b1, t1, -Math.cos(aMid), -Math.sin(aMid), 0)
+      pushTriOutward(b0, t1, t0, -Math.cos(aMid), -Math.sin(aMid), 0)
+    }
+  }
+
+  // 2) 底盖平面（z = -TOP, N = (0, 0, -1)）：完整一体圆角底板
+  const botContour: THREE.Vector2[] = [
+    ...arcPts(CORNER, -D + CORNER, -Math.PI, -Math.PI / 2, true, true),
+    ...arcPts(W - CORNER, -D + CORNER, -Math.PI / 2, 0, true, true),
+    ...arcPts(W - CORNER, -CORNER, 0, Math.PI / 2, true, true),
+    ...arcPts(CORNER, -CORNER, Math.PI / 2, Math.PI, true, true),
+  ].map((p) => new THREE.Vector2(p.x, p.y))
+  const botFaces = THREE.ShapeUtils.triangulateShape(botContour, [])
+  const botVertBase = pos.length / 3
+  for (const v of botContour) pushVert(v.x, v.y, -TOP, 0, 0, -1)
+  for (const tri of botFaces) {
+    pushTriOutward(botVertBase + tri[0]!, botVertBase + tri[1]!, botVertBase + tri[2]!, 0, 0, -1)
+  }
+
+  // 3) 四角圆弧竖壁（径向平滑法线）+ 左/后/右三面平整竖壁
+  const addCornerWall = (cx: number, cy: number, a0: number, a1: number) => {
+    const pts = arcPts(cx, cy, a0, a1, true, true)
+    const base = pos.length / 3
+    for (const p of pts) {
+      pushVert(p.x, p.y, -TOP, p.nx, p.ny, 0)
+      pushVert(p.x, p.y, TOP, p.nx, p.ny, 0)
+    }
+    for (let i = 0; i < pts.length - 1; i++) {
+      const b0 = base + i * 2
+      const t0 = b0 + 1
+      const b1 = base + (i + 1) * 2
+      const t1 = b1 + 1
+      const nx = (pts[i]!.nx + pts[i + 1]!.nx) * 0.5
+      const ny = (pts[i]!.ny + pts[i + 1]!.ny) * 0.5
+      pushTriOutward(b0, b1, t1, nx, ny, 0)
+      pushTriOutward(b0, t1, t0, nx, ny, 0)
+    }
+  }
+  addCornerWall(CORNER, -D + CORNER, -Math.PI, -Math.PI / 2)
+  addCornerWall(W - CORNER, -D + CORNER, -Math.PI / 2, 0)
+  addCornerWall(W - CORNER, -CORNER, 0, Math.PI / 2)
+  addCornerWall(CORNER, -CORNER, Math.PI / 2, Math.PI)
+
+  const addFlatWall = (x0: number, y0: number, x1: number, y1: number, nx: number, ny: number) => {
+    const b0 = pushVert(x0, y0, -TOP, nx, ny, 0)
+    const t0 = pushVert(x0, y0, TOP, nx, ny, 0)
+    const b1 = pushVert(x1, y1, -TOP, nx, ny, 0)
+    const t1 = pushVert(x1, y1, TOP, nx, ny, 0)
+    pushTriOutward(b0, b1, t1, nx, ny, 0)
+    pushTriOutward(b0, t1, t0, nx, ny, 0)
+  }
+  // 右壁 (x = W)、后壁 (y = 0)、左壁 (x = 0)
+  addFlatWall(W, -D + CORNER, W, -CORNER, 1, 0)
+  addFlatWall(W - CORNER, 0, CORNER, 0, 0, 1)
+  addFlatWall(0, -CORNER, 0, -D + CORNER, -1, 0)
+
+  // 4) 一体前壁（y = -D, N = (0, -1, 0)）：全宽共面，[sx0, sx1] 顶沿严丝合缝贴合指槽下唇 z_lip(x)
+  const frontXs = [CORNER, ...xs, W - CORNER]
+  const frontBase = pos.length / 3
+  for (const x of frontXs) {
+    const [p] = scoopProfile(x)
+    const zTop = TOP - scoopH * p
+    pushVert(x, -D, -TOP, 0, -1, 0)
+    pushVert(x, -D, zTop, 0, -1, 0)
+  }
+  for (let i = 0; i < frontXs.length - 1; i++) {
+    const b0 = frontBase + i * 2
+    const t0 = b0 + 1
+    const b1 = frontBase + (i + 1) * 2
+    const t1 = b1 + 1
+    pushTriOutward(b0, b1, t1, 0, -1, 0)
+    pushTriOutward(b0, t1, t0, 0, -1, 0)
+  }
+
+  // 5) 3D CNC 指槽曲面（x ∈ [sx0, sx1], v ∈ [0, 1]）：
+  //    v=0 位于前壁下唇 (x, -D, TOP - scoopH*p)，解析法线 (0, 0, +1) 与前壁形成连续 U 形 90° 凸倒角；
+  //    v=1 位于掌托内收线 (x, -D + scoopD*p, TOP)，解析法线 (0, 0, +1) 与顶盖 G1 零曲率无痕融合。
+  const scoopGrid: number[][] = []
+  for (let j = 0; j <= NV; j++) {
+    const v = j / NV
+    const fZ = v * v * (3 - 2 * v)
+    const dfZ = 6 * v * (1 - v)
+    const row: number[] = []
+    for (let i = 0; i <= NX; i++) {
+      const x = xs[i]!
+      const [p, dp] = scoopProfile(x)
+      const sy = -D + scoopD * p * v
+      const sz = TOP - scoopH * p * (1 - fZ)
+      // dP/dx = (1, scoopD * dp * v, -scoopH * dp * (1 - fZ))
+      // dP/dv = (0, scoopD * p, scoopH * p * dfZ)
+      let nx = 0
+      let ny = -scoopH * p * dfZ
+      let nz = scoopD * p
+      if (p > 1e-5) {
+        const dpxY = scoopD * dp * v
+        const dpxZ = -scoopH * dp * (1 - fZ)
+        const dpvY = scoopD * p
+        const dpvZ = scoopH * p * dfZ
+        nx = dpxY * dpvZ - dpxZ * dpvY
+        ny = -dpvZ
+        nz = dpvY
+      } else {
+        nx = 0
+        ny = 0
+        nz = 1
+      }
+      const len = Math.hypot(nx, ny, nz) || 1
+      row.push(pushVert(x, sy, sz, nx / len, ny / len, nz / len))
+    }
+    scoopGrid.push(row)
+  }
+  for (let j = 0; j < NV; j++) {
+    for (let i = 0; i < NX; i++) {
+      const a = scoopGrid[j]![i]!
+      const b = scoopGrid[j]![i + 1]!
+      const c = scoopGrid[j + 1]![i + 1]!
+      const d = scoopGrid[j + 1]![i]!
+      pushTriOutward(a, b, c, 0, -0.3, 1)
+      pushTriOutward(a, c, d, 0, -0.3, 1)
+    }
+  }
+
+  const geo = new THREE.BufferGeometry()
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3))
+  geo.setIndex(idx)
+  const shellMat = new THREE.MeshStandardMaterial({
+    color: SILVER,
+    metalness: 1,
+    roughness: 0.28,
+    side: THREE.DoubleSide,
+  })
+  return new THREE.Mesh(geo, shellMat)
+})()
 
 // 16 英寸触控板约 160 × 100 mm，离前沿 11 mm。
 const PAD = { w: 424, h: 262 }
@@ -120,31 +388,31 @@ const padX = (W - PAD.w) / 2
 const padY = D - 28 - PAD.h
 
 function Base() {
+  const feet: [number, number][] = [
+    [FOOT_INSET, FOOT_INSET],
+    [W - FOOT_INSET, FOOT_INSET],
+    [FOOT_INSET, D - FOOT_INSET],
+    [W - FOOT_INSET, D - FOOT_INSET],
+  ]
   return (
-    <layer x={STAGE.x} y={STAGE.groundY - TOP} width={W} height={D} origin={`${W / 2} 0`} rotateX="90" preserve-3d>
-      <path d={deckPath} fill-rule="evenodd" fill={SILVER} material={SHELL} depth={T} stroke="none" />
-      {/* 掌托前沿凹槽：在触控板前方绘制深色凹槽标记 */}
-      <rect
-        x={(W - (PAD.w + 20)) / 2}
-        y={padY + PAD.h + 8}
-        width={PAD.w + 20}
-        height={16}
-        rx="8"
-        fill="#6d7278"
-        z={TOP + 0.01}
-        stroke="none"
-      />
-      {/* 凹槽内部亮面 */}
-      <rect
-        x={(W - (PAD.w + 12)) / 2}
-        y={padY + PAD.h + 10}
-        width={PAD.w + 12}
-        height={12}
-        rx="6"
-        fill="#9da1a6"
-        z={TOP + 0.015}
-        stroke="none"
-      />
+    <layer x={STAGE.x} y={STAGE.groundY - TOP - FOOT_H} width={W} height={D} origin={`${W / 2} 0`} rotateX="90" preserve-3d>
+      <model object={unibodyBase} unit={1} x="0" y="0" fill={SILVER} material={SHELL} />
+      {/* 底壳四角黑色硅胶圆脚垫 */}
+      {feet.map(([fx, fy]) => (
+        <rect
+          x={fx - FOOT_R}
+          y={fy - FOOT_R}
+          width={FOOT_R * 2}
+          height={FOOT_R * 2}
+          rx={FOOT_R}
+          round="z"
+          fill="#202226"
+          material={{ finish: 'plastic', roughness: 0.85 }}
+          depth={FOOT_H}
+          z={-TOP - FOOT_H / 2}
+          stroke="none"
+        />
+      ))}
       {/* 键盘井：有厚度的哑光黑托板。用 path 挤出，圆角不受薄壁的 rx 限制 */}
       <rect
         x={WELL_BOX.x}
@@ -220,7 +488,7 @@ function Base() {
       />
       <path d={keyPath} fill={KEY} material="plastic" depth="4" z={TOP + 1.6} stroke="none" />
       {/* 转轴：黑色的转轴盖，左右收在机身圆角里 */}
-      <rect x={CORNER + 24} y="-8" width={W - 2 * CORNER - 48} height="18" rx="9" fill="#2a2b2f" material="plastic" depth="18" z={TOP - 3} />
+      <rect x={CORNER + 24} y="1" width={W - 2 * CORNER - 48} height="13" rx="6.5" round="z" fill="#2a2b2f" material="plastic" depth="3.5" z={TOP - 1.35} />
       {/* 右侧接口：雷雳、HDMI、SDXC。层的 x 横跨机身厚度，y 沿进深 */}
       <layer x={W - T / 2} y="0" width={T} height={D} origin={`${T / 2} 0`} rotateY="90" z="0.3" cast-shadow="false">
         <rect x={T / 2 - 4} y="150" width="8" height="24" rx="4" fill="#1c1d20" />
@@ -300,7 +568,7 @@ function Wallpaper() {
 
 function Lid() {
   return (
-    <layer x={STAGE.x} y={STAGE.groundY - T + 4 - LID_H} width={W} height={LID_H} origin={`${W / 2} ${LID_H}`} rotateX={LID_TILT}>
+    <layer x={STAGE.x} y={STAGE.groundY - T - FOOT_H + 4 - LID_H} width={W} height={LID_H} origin={`${W / 2} ${LID_H}`} rotateX={LID_TILT}>
       <rect width={W} height={LID_H} rx={CORNER} round="z" fill={SILVER} material={SHELL} depth={LID_T} z={-LID_T / 2 - 1} stroke="none" />
       {/* 屏幕玻璃贴在盖内侧，不再单独投一圈影 */}
       <rect x={GLASS_INSET} y={GLASS_INSET} width={W - 2 * GLASS_INSET} height={LID_H - 2 * GLASS_INSET} rx={CORNER - GLASS_INSET} fill="#050608" cast-shadow="false" />

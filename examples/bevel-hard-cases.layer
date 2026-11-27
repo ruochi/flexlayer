@@ -1,0 +1,33 @@
+<layer width="960" height="640" background="#f3efe6" camera="fov 30, orbit 22 24, distance 1600, at 480 470 0">
+  <ground y="520" rotateX="90" fill="#e7e0d4" shadow-blur="48" shadow-opacity="0.30" />
+  <layer x="0" y="520" width="960" height="400" origin="480 0" rotateX="90" preserve-3d>
+
+    <!-- 1. 圆角矩形挤出：弯棱连成一条闭合折线，四角是连续曲率。
+         竖直棱 round="z"，顶面折棱保持直角，正是机身的形状。 -->
+    <path d="M 660 40 H 860 A 30 30 0 0 1 890 70 V 160 A 30 30 0 0 1 860 190 H 660 A 30 30 0 0 1 630 160 V 70 A 30 30 0 0 1 660 40 Z"
+          depth="50" z="25" fill="#c6c9ce" material="metal" round="z" />
+
+    <!-- 2. 圆柱端面：整圈棱。左右两侧落在轮廓上（只看得见一个面），
+         同一条棱上正反两种朝向同时出现。 -->
+    <cylinder cx="192" cy="162" r="72" height="120" z="60" fill="#cfd3d8" material="metal 0.2" />
+
+    <!-- 3. 方盒：三条棱交汇的顶点，最容易重复计能量或漏掉。 -->
+    <rect x="250" y="30" width="170" height="170" depth="120" z="60" fill="#b9bec5" material="metal 0.24" />
+
+    <!-- 4. 球：没有折棱，整圈都是轮廓，倒角路径不该介入。 -->
+    <sphere cx="520" cy="100" r="52" z="52" fill="#4CC3D9" material="metal 0.2" />
+
+    <!-- 5. L 形凹棱：凹角与凸角在同一条折线上，能量一负一正。 -->
+    <path d="M 60 240 H 200 V 300 H 280 V 390 H 60 Z" depth="36" z="18" fill="#d8d2c6" material="metal 0.3" />
+
+    <!-- 6. 被遮挡一半的棱：前面的高块挡住后面长条的中段。 -->
+    <rect x="330" y="250" width="300" height="40" depth="80" z="40" fill="#c2c7cd" material="metal 0.26" />
+    <rect x="430" y="210" width="80" height="130" depth="150" z="75" fill="#aab0b8" material="metal 0.3" />
+
+    <!-- 7. 细缝阵：亚像素窄槽，检查是否出现摩尔纹。 -->
+    <rect x="680" y="240" width="110" height="12" depth="40" z="20" fill="#4a4d52" material="metal 0.4" />
+    <rect x="680" y="280" width="110" height="12" depth="40" z="20" fill="#4a4d52" material="metal 0.4" />
+    <rect x="680" y="320" width="110" height="12" depth="40" z="20" fill="#4a4d52" material="metal 0.4" />
+    <rect x="680" y="360" width="110" height="12" depth="40" z="20" fill="#4a4d52" material="metal 0.4" />
+  </layer>
+</layer>
