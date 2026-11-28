@@ -757,4 +757,48 @@ describe('软件光栅', () => {
     expect(viewed.mid).toBeGreaterThan(8)
     expect(viewed.edge).toBeGreaterThan(viewed.mid * 0.6)
   })
+
+  it('P1 自动折痕法线保持 90° 硬棱平坦并平滑焊接无索引圆柱曲面', async () => {
+    const { computeAutoNormals } = await import('./software-mesh.js')
+    // 1. Non-indexed 90° corner: front face (+Z) meeting right face (+X) along x=1.
+    const boxPos = new Float32Array([
+      0, 0, 1, 1, 0, 1, 1, 1, 1,
+      0, 0, 1, 1, 1, 1, 0, 1, 1,
+      1, 0, 1, 1, 0, 0, 1, 1, 0,
+      1, 0, 1, 1, 1, 0, 1, 1, 1,
+    ])
+    const boxIdx = new Uint32Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    const boxNrm = computeAutoNormals(boxPos, boxIdx)
+    // Shared corner vertex (1,0,1) on front face (v=1) vs right face (v=6) must NOT bleed across 90°!
+    const dot90 =
+      boxNrm[3]! * boxNrm[18]! +
+      boxNrm[4]! * boxNrm[19]! +
+      boxNrm[5]! * boxNrm[20]!
+    expect(Math.abs(dot90)).toBeLessThan(1e-4)
+
+    // 2. Non-indexed 24-segment cylinder wall: adjacent facets differ by 15° (< 42° crease),
+    // so coincident seam vertices weld and point radially outward.
+    const segs = 24
+    const cylPos: number[] = []
+    const cylIdx: number[] = []
+    for (let s = 0; s < segs; s++) {
+      const a0 = (s / segs) * Math.PI * 2
+      const a1 = ((s + 1) / segs) * Math.PI * 2
+      const x0 = Math.cos(a0), z0 = Math.sin(a0)
+      const x1 = Math.cos(a1), z1 = Math.sin(a1)
+      const base = cylPos.length / 3
+      cylPos.push(
+        x0, 0, z0, x0, 2, z0, x1, 2, z1,
+        x0, 0, z0, x1, 2, z1, x1, 0, z1,
+      )
+      cylIdx.push(base, base + 1, base + 2, base + 3, base + 4, base + 5)
+    }
+    const cylNrm = computeAutoNormals(new Float32Array(cylPos), new Uint32Array(cylIdx))
+    // Seam at angle 0 is shared by segment 0 v=0 and segment 23 v=(23*6 + 5): normals must weld identically to (+1, 0, 0)
+    const vLast = (segs - 1) * 6 + 5
+    expect(cylNrm[0]).toBeCloseTo(1, 2)
+    expect(Math.abs(cylNrm[2]!)).toBeLessThan(0.02)
+    expect(cylNrm[0]).toBeCloseTo(cylNrm[vLast * 3]!, 4)
+    expect(cylNrm[2]).toBeCloseTo(cylNrm[vLast * 3 + 2]!, 4)
+  })
 })

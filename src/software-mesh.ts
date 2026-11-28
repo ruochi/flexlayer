@@ -405,34 +405,148 @@ function buildExtrude(node: MeshLayoutNode) {
   return buildExtrudeMesh(node.mesh.depth, node.mesh.fillRule, o.x, o.y, packRings(tessellateSvgPath(node.mesh.d, 16, Math.PI / 24)))
 }
 
-function smoothNormals(positions: Float32Array, indices: Uint32Array) {
+/**
+ * P1: Position-welded crease-angle auto-normals for raw Three.js `BufferGeometry`
+ * models that omit vertex normals. Welds coincident vertices across non-indexed
+ * soups while splitting normals across creases steeper than ~42° (`cos = 0.743`),
+ * so un-normaled CAD boxes keep crisp flat faces + micro-bevels whereas 24–32
+ * segment cylinders, lathes, and domes automatically shade smoothly.
+ */
+export function computeAutoNormals(positions: Float32Array, indices: Uint32Array): Float32Array {
+  if (process.env.FLEX_P1_MODEL === '0') {
+    const out = new Float32Array(positions.length)
+    for (let i = 0; i < indices.length; i += 3) {
+      const ia = indices[i]! * 3
+      const ib = indices[i + 1]! * 3
+      const ic = indices[i + 2]! * 3
+      const ax = positions[ib]! - positions[ia]!
+      const ay = positions[ib + 1]! - positions[ia + 1]!
+      const az = positions[ib + 2]! - positions[ia + 2]!
+      const bx = positions[ic]! - positions[ia]!
+      const by = positions[ic + 1]! - positions[ia + 1]!
+      const bz = positions[ic + 2]! - positions[ia + 2]!
+      const nx = ay * bz - az * by
+      const ny = az * bx - ax * bz
+      const nz = ax * by - ay * bx
+      for (const at of [ia, ib, ic]) {
+        out[at]! += nx
+        out[at + 1]! += ny
+        out[at + 2]! += nz
+      }
+    }
+    for (let i = 0; i < out.length; i += 3) {
+      const len = Math.hypot(out[i]!, out[i + 1]!, out[i + 2]!) || 1
+      out[i]! /= len
+      out[i + 1]! /= len
+      out[i + 2]! /= len
+    }
+    return out
+  }
+
+  const vCount = Math.floor(positions.length / 3)
+  const triCount = Math.floor(indices.length / 3)
   const out = new Float32Array(positions.length)
-  for (let i = 0; i < indices.length; i += 3) {
-    const ia = indices[i]! * 3
-    const ib = indices[i + 1]! * 3
-    const ic = indices[i + 2]! * 3
-    const ax = positions[ib]! - positions[ia]!
-    const ay = positions[ib + 1]! - positions[ia + 1]!
-    const az = positions[ib + 2]! - positions[ia + 2]!
-    const bx = positions[ic]! - positions[ia]!
-    const by = positions[ic + 1]! - positions[ia + 1]!
-    const bz = positions[ic + 2]! - positions[ia + 2]!
-    const nx = ay * bz - az * by
-    const ny = az * bx - ax * bz
-    const nz = ax * by - ay * bx
-    for (const at of [ia, ib, ic]) {
-      out[at]! += nx
-      out[at + 1]! += ny
-      out[at + 2]! += nz
+  if (vCount === 0 || triCount === 0) return out
+
+  let minX = Infinity, minY = Infinity, minZ = Infinity
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+  for (let i = 0; i < vCount * 3; i += 3) {
+    const x = positions[i]!, y = positions[i + 1]!, z = positions[i + 2]!
+    if (x < minX) minX = x
+    if (y < minY) minY = y
+    if (z < minZ) minZ = z
+    if (x > maxX) maxX = x
+    if (y > maxY) maxY = y
+    if (z > maxZ) maxZ = z
+  }
+  const diag = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ)
+  const invTol = 1 / Math.max(diag * 1e-5, 1e-7)
+
+  const weldedOf = new Int32Array(vCount)
+  const cellMap = new Map<string, number>()
+  let uniqueCount = 0
+  for (let v = 0; v < vCount; v++) {
+    const x = Math.round(positions[v * 3]! * invTol)
+    const y = Math.round(positions[v * 3 + 1]! * invTol)
+    const z = Math.round(positions[v * 3 + 2]! * invTol)
+    const key = `${x},${y},${z}`
+    let id = cellMap.get(key)
+    if (id === undefined) {
+      id = uniqueCount++
+      cellMap.set(key, id)
+    }
+    weldedOf[v] = id
+  }
+
+  const faceUnit = new Float32Array(triCount * 3)
+  const cornerAngle = new Float32Array(triCount * 3)
+  const incident: number[][] = Array.from({ length: uniqueCount }, () => [])
+
+  for (let t = 0; t < triCount; t++) {
+    const v0 = indices[t * 3]!
+    const v1 = indices[t * 3 + 1]!
+    const v2 = indices[t * 3 + 2]!
+    const ia = v0 * 3, ib = v1 * 3, ic = v2 * 3
+    const e01x = positions[ib]! - positions[ia]!
+    const e01y = positions[ib + 1]! - positions[ia + 1]!
+    const e01z = positions[ib + 2]! - positions[ia + 2]!
+    const e02x = positions[ic]! - positions[ia]!
+    const e02y = positions[ic + 1]! - positions[ia + 1]!
+    const e02z = positions[ic + 2]! - positions[ia + 2]!
+    const e12x = positions[ic]! - positions[ib]!
+    const e12y = positions[ic + 1]! - positions[ib + 1]!
+    const e12z = positions[ic + 2]! - positions[ib + 2]!
+    const nx = e01y * e02z - e01z * e02y
+    const ny = e01z * e02x - e01x * e02z
+    const nz = e01x * e02y - e01y * e02x
+    const len = Math.hypot(nx, ny, nz)
+    if (len <= 1e-12) continue
+    faceUnit[t * 3] = nx / len
+    faceUnit[t * 3 + 1] = ny / len
+    faceUnit[t * 3 + 2] = nz / len
+    cornerAngle[t * 3] = Math.atan2(len, e01x * e02x + e01y * e02y + e01z * e02z)
+    cornerAngle[t * 3 + 1] = Math.atan2(len, -(e01x * e12x + e01y * e12y + e01z * e12z))
+    cornerAngle[t * 3 + 2] = Math.atan2(len, e02x * e12x + e02y * e12y + e02z * e12z)
+    incident[weldedOf[v0]!]!.push(t * 3)
+    incident[weldedOf[v1]!]!.push(t * 3 + 1)
+    incident[weldedOf[v2]!]!.push(t * 3 + 2)
+  }
+
+  const CREASE_COS = Math.cos((42 * Math.PI) / 180)
+  for (let t = 0; t < triCount; t++) {
+    const fnx = faceUnit[t * 3]!, fny = faceUnit[t * 3 + 1]!, fnz = faceUnit[t * 3 + 2]!
+    for (let k = 0; k < 3; k++) {
+      const v = indices[t * 3 + k]!
+      const list = incident[weldedOf[v]!]!
+      let sx = 0, sy = 0, sz = 0
+      for (let m = 0; m < list.length; m++) {
+        const ref = list[m]!
+        const ot = Math.floor(ref / 3)
+        const dot = fnx * faceUnit[ot * 3]! + fny * faceUnit[ot * 3 + 1]! + fnz * faceUnit[ot * 3 + 2]!
+        if (dot >= CREASE_COS) {
+          const w = cornerAngle[ref]!
+          sx += faceUnit[ot * 3]! * w
+          sy += faceUnit[ot * 3 + 1]! * w
+          sz += faceUnit[ot * 3 + 2]! * w
+        }
+      }
+      const sl = Math.hypot(sx, sy, sz) || 1
+      out[v * 3]! += sx / sl
+      out[v * 3 + 1]! += sy / sl
+      out[v * 3 + 2]! += sz / sl
     }
   }
-  for (let i = 0; i < out.length; i += 3) {
-    const len = Math.hypot(out[i]!, out[i + 1]!, out[i + 2]!) || 1
-    out[i]! /= len
-    out[i + 1]! /= len
-    out[i + 2]! /= len
+  for (let v = 0; v < vCount; v++) {
+    const len = Math.hypot(out[v * 3]!, out[v * 3 + 1]!, out[v * 3 + 2]!) || 1
+    out[v * 3]! /= len
+    out[v * 3 + 1]! /= len
+    out[v * 3 + 2]! /= len
   }
   return out
+}
+
+function smoothNormals(positions: Float32Array, indices: Uint32Array) {
+  return computeAutoNormals(positions, indices)
 }
 
 function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
@@ -1503,25 +1617,49 @@ function surfaceScalars(material: MeshLayoutNode['material'] | undefined, prim?:
  * 内核拿到世界半径后只做一件事：按该批次所在深度折成像素。
  */
 function assignBevelRadii(batches: Batch[]): void {
-  /* 只有光面金属有可辨认的圆角高光；塑料键帽、橡胶、布料硬做只会把键盘
-   * 画成网格。这层筛在内核里也有一道，两处保持一致。
-   *
-   * 不需要折棱表：内核按射线自己找相邻面，于是没有面法线可查的网格
-   * （`<model>`）也能做。 */
+  /* 光面金属拥有完整圆角高光；P1 起对具备一定壁厚（最薄边 >= 3.2）的光滑硬质塑料 /
+   * 清漆电介质（roughness <= 0.34 或 clearcoat >= 0.25）同步开启微圆角菲涅尔亮边与
+   * 内凹暗缝，同时自动跳过薄键帽（depth <= 4 且粗糙）与哑光橡胶，避免把键盘画成网格。 */
+  const p1 = process.env.FLEX_P1_MODEL !== '0'
+  const isMetalBevel = (batch: Batch) =>
+    batch.material === 'metal' || batch.material === 'mirror' || batch.material === 'brushed'
+  const isGlossyDielectricBevel = (batch: Batch) => {
+    if (!p1 || batch.material !== 'plastic') return false
+    const glossy = batch.roughness <= 0.34 || (batch.clearcoat ?? 0) >= 0.25
+    if (!glossy) return false
+    let minX = Infinity, minY = Infinity, minZ = Infinity
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+    const pos = batch.positions
+    for (let i = 0; i + 2 < pos.length; i += 3) {
+      const x = pos[i]!, y = pos[i + 1]!, z = pos[i + 2]!
+      if (x < minX) minX = x
+      if (y < minY) minY = y
+      if (z < minZ) minZ = z
+      if (x > maxX) maxX = x
+      if (y > maxY) maxY = y
+      if (z > maxZ) maxZ = z
+    }
+    const minExtent = Math.min(maxX - minX, maxY - minY, maxZ - minZ)
+    return minExtent >= 3.2
+  }
   const eligible = batches.filter(
     (batch) =>
       batch.positions.length >= 9 &&
       batch.indices.length >= 3 &&
-      (batch.material === 'metal' || batch.material === 'mirror' || batch.material === 'brushed'),
+      (isMetalBevel(batch) || isGlossyDielectricBevel(batch)),
   )
   if (!eligible.length) return
   const recommendation = recommendBevels(
     eligible.map((batch) => ({ positions: batch.positions, indices: batch.indices })),
   )
   for (let i = 0; i < eligible.length; i++) {
-    eligible[i]!.bevelWorld = recommendation.meshes[i]?.radius ?? null
+    const baseRadius = recommendation.meshes[i]?.radius ?? null
+    if (baseRadius != null && baseRadius > 0) {
+      eligible[i]!.bevelWorld = isMetalBevel(eligible[i]!) ? baseRadius : baseRadius * 0.78
+    } else {
+      eligible[i]!.bevelWorld = null
+    }
   }
-
 }
 
 function groupDepth(group: Batch[]): number {
