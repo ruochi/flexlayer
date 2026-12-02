@@ -5,9 +5,10 @@
  *
  * Precedence:
  *   1. `RENDER_REF` when the repository variable pins one.
- *   2. `release/addons-*` → the commit `BUILD.json` records. A release branch
- *      exists only in this repository, so using its name would checkout
- *      nothing; the recorded commit is the tree the addons were built from.
+ *   2. `release/addons-*` or `cursor/release-addons-*` → the commit
+ *      `BUILD.json` records. A release branch exists only in this repository,
+ *      so using its name would checkout nothing; the recorded commit is the
+ *      tree the addons were built from.
  *   3. the pull request head branch, for paired quality branches.
  *   4. `main`.
  *
@@ -33,7 +34,10 @@ export function resolveRendererRef({
 } = {}) {
   if (pinned) return pinned
 
-  if (headRef.startsWith('release/addons-')) {
+  if (
+    headRef.startsWith('release/addons-')
+    || headRef.startsWith('cursor/release-addons-')
+  ) {
     const manifest = JSON.parse(readFileSync(buildPath, 'utf8'))
     const commits = new Set(
       Object.values(manifest.binaries ?? {}).map((entry) => entry.commit).filter(Boolean),
