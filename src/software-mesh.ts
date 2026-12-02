@@ -135,6 +135,13 @@ type Batch = {
   outline: SphereOutline | null
   /** 卡通和漫画跟这条曲线走。不写是平面。 */
   form?: 'sphere' | 'cylinder' | 'flat'
+  /** 圆柱或旋转体在模型局部空间里的单位对称轴。 */
+  axis?: [number, number, number]
+  /** 原生解析 SDF 棱线通道字段（与 Studio 倒角高光棱同源）。 */
+  inkEnabled?: boolean
+  inkOutline?: [number, number, number, number, number]
+  inkCrease?: [number, number, number, number, number]
+  inkHidden?: [number, number, number, number, number]
   /** 折棱线段，`[ia, ib, n0x, n0y, n0z, n1x, n1y, n1z]` 八元组。 */
   /**
    * 这个网格的倒角半径，**世界单位**。由 `bevel-recommend.ts` 的全局统计给出：
@@ -204,6 +211,14 @@ type ModelPrim = {
   /** 下标是顶点，画成屏幕像素的圆点。 */
   points?: boolean
   pointPx?: number
+  shape?: InferredPrimShape
+}
+
+export type InferredPrimShape = {
+  form: 'sphere' | 'cylinder' | 'flat'
+  outline: SphereOutline | null
+  axis?: [number, number, number]
+  spanRadius: number
 }
 
 const geometryCache = new Map<string, MeshGeometry | null>()
@@ -549,6 +564,190 @@ function smoothNormals(positions: Float32Array, indices: Uint32Array) {
   return computeAutoNormals(positions, indices)
 }
 
+function eigenSymmetric3x3(
+  a00: number,
+  a01: number,
+  a02: number,
+  a11: number,
+  a12: number,
+  a22: number,
+): { values: [number, number, number]; smallestAxis: [number, number, number] } {
+  const m = [
+    [a00, a01, a02],
+    [a01, a11, a12],
+    [a02, a12, a22],
+  ]
+  const v = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ]
+  for (let sweep = 0; sweep < 14; sweep++) {
+    let p = 0, q = 1
+    let best = Math.abs(m[0]![1]!)
+    if (Math.abs(m[0]![2]!) > best) { best = Math.abs(m[0]![2]!); p = 0; q = 2 }
+    if (Math.abs(m[1]![2]!) > best) { best = Math.abs(m[1]![2]!); p = 1; q = 2 }
+    if (best < 1e-11) break
+    const app = m[p]![p]!, aqq = m[q]![q]!, apq = m[p]![q]!
+    const tau = (aqq - app) / (2 * apq)
+    const t = tau >= 0 ? 1 / (tau + Math.hypot(1, tau)) : -1 / (-tau + Math.hypot(1, tau))
+    const c = 1 / Math.hypot(1, t)
+    const s = t * c
+    m[p]![p] = app - t * apq
+    m[q]![q] = aqq + t * apq
+    m[p]![q] = 0
+    m[q]![p] = 0
+    for (let r = 0; r < 3; r++) {
+      if (r === p || r === q) continue
+      const mrp = m[r]![p]!, mrq = m[r]![q]!
+      m[r]![p] = m[p]![r] = c * mrp - s * mrq
+      m[r]![q] = m[q]![r] = s * mrp + c * mrq
+    }
+    for (let r = 0; r < 3; r++) {
+      const vrp = v[r]![p]!, vrq = v[r]![q]!
+      v[r]![p] = c * vrp - s * vrq
+      v[r]![q] = s * vrp + c * vrq
+    }
+  }
+  const order = [0, 1, 2].sort((i, j) => m[i]![i]! - m[j]![j]!)
+  const i0 = order[0]!
+  let ax = v[0]![i0]!, ay = v[1]![i0]!, az = v[2]![i0]!
+  const len = Math.hypot(ax, ay, az) || 1
+  ax /= len; ay /= len; az /= len
+  if (ay < -1e-4 || (Math.abs(ay) <= 1e-4 && az < 0)) {
+    ax = -ax; ay = -ay; az = -az
+  }
+  return {
+    values: [m[order[0]!]![order[0]!]!, m[order[1]!]![order[1]!]!, m[order[2]!]![order[2]!]!],
+    smallestAxis: [ax, ay, az],
+  }
+}
+
+/**
+ * Rotation-invariant geometric shape classifier for Three.js / GLB primitives.
+ * Distinguishes full closed spheres (with analytic silhouette ring), arbitrary-axis
+ * cylinders / cones / lathe cups (via 3×3 smooth-normal covariance eigendecomposition),
+ * doubly-curved spherical caps / tori, and flat-faced polyhedra.
+ */
+export function inferPrimShape(
+  positions: Float32Array,
+  normals: Float32Array,
+  indices: Uint32Array,
+): InferredPrimShape {
+  const vCount = Math.floor(positions.length / 3)
+  const triCount = Math.floor(indices.length / 3)
+  if (vCount < 4 || triCount < 2) {
+    return { form: 'flat', outline: null, spanRadius: 0 }
+  }
+  let minX = Infinity, minY = Infinity, minZ = Infinity
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+  for (let i = 0; i < vCount * 3; i += 3) {
+    const x = positions[i]!, y = positions[i + 1]!, z = positions[i + 2]!
+    if (x < minX) minX = x
+    if (y < minY) minY = y
+    if (z < minZ) minZ = z
+    if (x > maxX) maxX = x
+    if (y > maxY) maxY = y
+    if (z > maxZ) maxZ = z
+  }
+  const dx = maxX - minX
+  const dy = maxY - minY
+  const dz = maxZ - minZ
+  const extents = [dx, dy, dz].sort((a, b) => a - b)
+  const spanRadius = extents[1]! * 0.5
+
+  const cx = (minX + maxX) * 0.5
+  const cy = (minY + maxY) * 0.5
+  const cz = (minZ + maxZ) * 0.5
+  const r = (dx + dy + dz) / 6
+  if (vCount >= 18 && r > 1e-5 && (extents[2]! - extents[0]!) * 0.5 <= 0.08 * r && normals.length >= vCount * 3) {
+    const step = Math.max(1, Math.floor(vCount / 96))
+    let isSphere = true
+    let snx = 0, sny = 0, snz = 0, samples = 0
+    for (let v = 0; v < vCount; v += step) {
+      const px = positions[v * 3]! - cx
+      const py = positions[v * 3 + 1]! - cy
+      const pz = positions[v * 3 + 2]! - cz
+      const dist = Math.hypot(px, py, pz)
+      if (Math.abs(dist - r) > 0.06 * r || dist <= 1e-7) {
+        isSphere = false
+        break
+      }
+      const nx = normals[v * 3]!, ny = normals[v * 3 + 1]!, nz = normals[v * 3 + 2]!
+      const radialDot = (px * nx + py * ny + pz * nz) / dist
+      if (radialDot < 0.88) {
+        isSphere = false
+        break
+      }
+      snx += nx; sny += ny; snz += nz; samples++
+    }
+    if (
+      isSphere &&
+      samples >= 12 &&
+      Math.abs(snx / samples) < 0.25 &&
+      Math.abs(sny / samples) < 0.25 &&
+      Math.abs(snz / samples) < 0.25
+    ) {
+      return { form: 'sphere', outline: { x: cx, y: cy, z: cz, r }, spanRadius: r }
+    }
+  }
+
+  if (normals.length < vCount * 3) {
+    return { form: 'flat', outline: null, spanRadius }
+  }
+
+  let totalArea = 0
+  let curvedArea = 0
+  let c00 = 0, c01 = 0, c02 = 0, c11 = 0, c12 = 0, c22 = 0
+  for (let t = 0; t < triCount; t++) {
+    const i0 = indices[t * 3]! * 3
+    const i1 = indices[t * 3 + 1]! * 3
+    const i2 = indices[t * 3 + 2]! * 3
+    const ux = positions[i1]! - positions[i0]!
+    const uy = positions[i1 + 1]! - positions[i0 + 1]!
+    const uz = positions[i1 + 2]! - positions[i0 + 2]!
+    const vx = positions[i2]! - positions[i0]!
+    const vy = positions[i2 + 1]! - positions[i0 + 1]!
+    const vz = positions[i2 + 2]! - positions[i0 + 2]!
+    const area = 0.5 * Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+    if (area <= 1e-12) continue
+    totalArea += area
+    const n0x = normals[i0]!, n0y = normals[i0 + 1]!, n0z = normals[i0 + 2]!
+    const n1x = normals[i1]!, n1y = normals[i1 + 1]!, n1z = normals[i1 + 2]!
+    const n2x = normals[i2]!, n2y = normals[i2 + 1]!, n2z = normals[i2 + 2]!
+    const d01 = Math.hypot(n0x - n1x, n0y - n1y, n0z - n1z)
+    const d12 = Math.hypot(n1x - n2x, n1y - n2y, n1z - n2z)
+    const d20 = Math.hypot(n2x - n0x, n2y - n0y, n2z - n0z)
+    if (Math.max(d01, d12, d20) <= 0.025) continue
+    let mx = n0x + n1x + n2x
+    let my = n0y + n1y + n2y
+    let mz = n0z + n1z + n2z
+    const ml = Math.hypot(mx, my, mz)
+    if (ml <= 1e-6) continue
+    mx /= ml; my /= ml; mz /= ml
+    curvedArea += area
+    c00 += area * mx * mx
+    c01 += area * mx * my
+    c02 += area * mx * mz
+    c11 += area * my * my
+    c12 += area * my * mz
+    c22 += area * mz * mz
+  }
+
+  if (totalArea <= 1e-9 || curvedArea < 0.16 * totalArea) {
+    return { form: 'flat', outline: null, spanRadius }
+  }
+  const inv = 1 / curvedArea
+  const eig = eigenSymmetric3x3(c00 * inv, c01 * inv, c02 * inv, c11 * inv, c12 * inv, c22 * inv)
+  if (eig.values[0] <= 0.085 && eig.values[1] >= 0.28) {
+    return { form: 'cylinder', outline: null, axis: eig.smallestAxis, spanRadius }
+  }
+  if (curvedArea >= 0.45 * totalArea) {
+    return { form: 'sphere', outline: null, spanRadius }
+  }
+  return { form: 'flat', outline: null, spanRadius }
+}
+
 function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
   if (node.mesh.type !== 'model') return []
   const mesh = node.mesh
@@ -663,6 +862,7 @@ function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
     if (indices.length < 3) continue
     const normals = prim.normals && prim.normals.length === src.length ? prim.normals : smoothNormals(positions, indices)
     const color = prim.color
+    const shape = process.env.FLEX_P1_MODEL === '0' ? undefined : inferPrimShape(positions, normals, indices)
     out.push({
       positions,
       normals,
@@ -687,6 +887,7 @@ function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
       ior: prim.ior,
       sheen: prim.sheen,
       anisotropy: prim.anisotropy,
+      shape,
     })
   }
   return out
@@ -943,27 +1144,16 @@ function paintNativeLines(
   const depth = frame.depth instanceof Float32Array ? frame.depth : new Float32Array(frame.depth)
   const owners = frame.owners instanceof Int16Array ? frame.owners : new Int16Array(frame.owners)
   const stroked = batches.some((batch) => batch.lines)
-  let canvas: Canvas
-  let hiColor: Uint8ClampedArray
-  if (stroked && samples > 1 && pw > outW && ph > outH) {
-    const hi = createCanvas(pw, ph)
-    const hctx = hi.getContext('2d')
-    const image = hctx.createImageData(pw, ph)
-    image.data.set(color)
-    hctx.putImageData(image, 0, 0)
-    paintMeshLines(hi, batches, authored, depth, owners, pw, ph, layer, perspective, originX, originY, viewW, viewH)
-    hiColor = hctx.getImageData(0, 0, pw, ph).data
-    canvas = resolveColor(hiColor, pw, ph, outW, outH)
-  } else {
-    hiColor = color
-    canvas = pw >= outW && ph >= outH ? resolveColor(color, pw, ph, outW, outH) : resolveColor(color, pw, ph, pw, ph)
-    paintMeshLines(canvas, batches, authored, depth, owners, pw, ph, layer, perspective, originX, originY, canvas.width / base, canvas.height / base)
-    if (layer.shading === 'toon') {
-      const ctx = canvas.getContext('2d')
-      const image = ctx.getImageData(0, 0, canvas.width, canvas.height)
-      hardenBands(image.data, canvas.width, canvas.height)
-      ctx.putImageData(image, 0, 0)
-    }
+  const hiColor = color
+  const canvas = pw >= outW && ph >= outH ? resolveColor(color, pw, ph, outW, outH) : resolveColor(color, pw, ph, pw, ph)
+  if (stroked) {
+    // Fill Pass and Vector Line Pass are decoupled: query the full high-res
+    // (2×/4×) depth & owners buffer for sub-pixel visibility, draw cleaned
+    // vector polylines onto an independent transparent Skia canvas with
+    // analytical AA, then Alpha Over onto the resolved fill pass.
+    const lineLayer = createCanvas(canvas.width, canvas.height)
+    paintMeshLines(lineLayer, batches, authored, depth, owners, pw, ph, layer, perspective, originX, originY, canvas.width / base, canvas.height / base)
+    canvas.getContext('2d').drawImage(lineLayer, 0, 0)
   }
   const plain: MeshFrame = { canvas, x: originX, y: originY, width: canvas.width / base, height: canvas.height / base }
   const dof = layer.dof
@@ -1024,8 +1214,37 @@ function rasterize(
       receiveShadow: ground.node.receiveShadow !== false,
     }
   })
+  const useNativeAnalyticInk =
+    stroked &&
+    !layer.dof &&
+    lookDrawsLines(layer.shading) &&
+    !batches.some((batch) => batch.lines && batch.lines.halo > 0)
+  if (useNativeAnalyticInk) {
+    for (const batch of batches) {
+      const st = batch.lines
+      if (!st) continue
+      const outRgba = parseRgbaCss(st.css)
+      if (!outRgba) continue
+      const creaseRgba = st.creaseCss ? parseRgbaCss(st.creaseCss) ?? outRgba : outRgba
+      const hidRgba = st.hiddenCss ? parseRgbaCss(st.hiddenCss) : null
+      batch.inkEnabled = true
+      batch.inkOutline = [outRgba[0], outRgba[1], outRgba[2], outRgba[3], st.widths[0]]
+      batch.inkCrease = [creaseRgba[0], creaseRgba[1], creaseRgba[2], creaseRgba[3], st.widths[1]]
+      if (hidRgba && st.widths[2] > 0) {
+        batch.inkHidden = [hidRgba[0], hidRgba[1], hidRgba[2], hidRgba[3], st.widths[2]]
+      }
+    }
+    return rasterizeNative(batches, layer, perspective, scale, samplesRequested, clip, nativeGrounds, false)
+  }
   if (!stroked && !layer.dof) return rasterizeNative(batches, layer, perspective, scale, samplesRequested, clip, nativeGrounds)
   return paintNativeLines(batches, layer, perspective, scale, samplesRequested, clip, nativeGrounds)
+}
+
+function parseRgbaCss(css: string): [number, number, number, number] | null {
+  const m = css.match(/rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)/)
+  if (!m) return null
+  const a = m[4] != null ? byte(Number(m[4]) * 255) : 255
+  return [Number(m[1]), Number(m[2]), Number(m[3]), a]
 }
 
 function downsampleSurface(
@@ -1071,44 +1290,14 @@ function formOf(node: MeshLayoutNode): 'sphere' | 'cylinder' | 'flat' {
   return 'flat'
 }
 
-/** A toon edge is a hard step. Stroke antialiasing leaves a ramp of one-off colors. */
-function hardenBands(data: Uint8ClampedArray, w: number, h: number) {
-  const src = new Uint8ClampedArray(data)
-  const keyAt = (i: number) => ((src[i] << 16) | (src[i + 1] << 8) | src[i + 2]) >>> 0
-  for (let y = 2; y < h - 2; y++) {
-    for (let x = 2; x < w - 2; x++) {
-      const i = (y * w + x) * 4
-      if (src[i + 3] < 200) continue
-      const counts = new Map<number, number>()
-      for (let dy = -2; dy <= 2; dy++) {
-        const row = (y + dy) * w
-        for (let dx = -2; dx <= 2; dx++) {
-          const j = (row + x + dx) * 4
-          if (src[j + 3] < 200) continue
-          const key = keyAt(j)
-          counts.set(key, (counts.get(key) ?? 0) + 1)
-        }
-      }
-      const mine = keyAt(i)
-      const mineN = counts.get(mine) ?? 0
-      let mode = mine
-      let modeN = 0
-      for (const [key, n] of counts) {
-        if (n > modeN) {
-          mode = key
-          modeN = n
-        }
-      }
-      if (mineN <= 4 && modeN >= 10 && mode !== mine) {
-        data[i] = (mode >>> 16) & 255
-        data[i + 1] = (mode >>> 8) & 255
-        data[i + 2] = mode & 255
-      }
-    }
-  }
-}
 
-function lineStyleOf(node: MeshLayoutNode, opacity: number, shading?: string): LineStyle | null {
+function lineStyleOf(
+  node: MeshLayoutNode,
+  opacity: number,
+  shading?: string,
+  fillRgbOverride?: [number, number, number],
+  scaleOverride?: number,
+): LineStyle | null {
   if (node.stroke !== 'none') {
     const widths = node.strokeWidths
     if (!(Math.max(widths[0], widths[1], widths[2]) > 0)) return null
@@ -1124,7 +1313,7 @@ function lineStyleOf(node: MeshLayoutNode, opacity: number, shading?: string): L
   if (node.strokeOff || !lookDrawsLines(shading)) return null
   const a = byte(opacity * 255)
   if (a <= 0) return null
-  const scale = shading === 'technical' ? 1 : lineScale(node)
+  const scale = shading === 'technical' ? 1 : (scaleOverride ?? lineScale(node))
   // Hidden was 1px and under-counted vs legacy once tol tightened to ±12
   // (QUALITY-5 §2). 1.9 clears the 0.7 ratio with headroom after look-round
   // metal desaturate / bevel lip changes shifted AA fringe out of ±12.
@@ -1133,7 +1322,7 @@ function lineStyleOf(node: MeshLayoutNode, opacity: number, shading?: string): L
   const hiddenCss = shading === 'technical' ? rgbaCss(LOOK_HIDDEN[0], LOOK_HIDDEN[1], LOOK_HIDDEN[2], a) : null
   let creaseCss: string | null = null
   if (shading === 'toon') {
-    const [fr, fg, fb] = fillBytes(node.fill, 1)
+    const [fr, fg, fb] = fillRgbOverride ?? fillBytes(node.fill, 1)
     creaseCss = rgbaCss(byte(fr * 0.45), byte(fg * 0.45), byte(fb * 0.45), a)
   }
   return { css, hiddenCss, creaseCss, widths, halo: 0 }
@@ -1173,6 +1362,13 @@ export function meshEdges(positions: Float32Array, indices: Uint32Array): MeshEd
   return edges
 }
 
+type PrimLineOverrides = {
+  fillRgb?: [number, number, number]
+  scaleOverride?: number
+  shape?: InferredPrimShape
+  applyShape?: boolean
+}
+
 function meshLineFields(
   node: MeshLayoutNode,
   opacity: number,
@@ -1180,81 +1376,31 @@ function meshLineFields(
   indices: Uint32Array,
   owner: number,
   shading?: string,
-): Pick<Batch, 'edges' | 'lines' | 'outline' | 'owner' | 'form'> {
-  const lines = lineStyleOf(node, opacity, shading)
-  const outline = sphereOutlineOf(node)
-  if (!lines) return { edges: NO_EDGES, lines: null, outline, owner, form: formOf(node) }
+  primOverrides?: PrimLineOverrides,
+): Pick<Batch, 'edges' | 'lines' | 'outline' | 'owner' | 'form' | 'axis'> {
+  const lines = lineStyleOf(
+    node,
+    opacity,
+    shading,
+    primOverrides?.fillRgb,
+    primOverrides?.scaleOverride,
+  )
+  const inferred = primOverrides?.applyShape ? primOverrides.shape : undefined
+  const outline = inferred ? inferred.outline : sphereOutlineOf(node)
+  const form = inferred ? inferred.form : formOf(node)
+  const axis = inferred?.axis
+  if (!lines) return { edges: NO_EDGES, lines: null, outline, owner, form, ...(axis ? { axis } : {}) }
   return {
-    edges: meshEdges(positions, indices),
+    edges: outline ? NO_EDGES : meshEdges(positions, indices),
     lines,
     outline,
     owner,
-    form: formOf(node),
+    form,
+    ...(axis ? { axis } : {}),
   }
 }
 
 
-function parseCssRgb(css: string): [number, number, number] | null {
-  const m = css.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/)
-  if (!m) return null
-  return [Number(m[1]), Number(m[2]), Number(m[3])]
-}
-
-/** Integer-radius stamp along a polyline — no canvas AA wash into the fill. */
-function paintRunCrisp(
-  data: Uint8ClampedArray,
-  width: number,
-  height: number,
-  points: Array<{ x: number; y: number }>,
-  hidden: boolean,
-  rgb: [number, number, number],
-  lineWidth: number,
-  scale: number,
-  dashOffset = 0,
-) {
-  const radius = Math.max(0.5, (lineWidth * scale) / 2)
-  const r2 = radius * radius
-  const dash = hidden ? ([6 * scale, 4 * scale] as const) : null
-  let traveled = -dashOffset
-  const stamp = (x: number, y: number) => {
-    const x0 = Math.max(0, Math.floor(x - radius))
-    const y0 = Math.max(0, Math.floor(y - radius))
-    const x1 = Math.min(width - 1, Math.ceil(x + radius))
-    const y1 = Math.min(height - 1, Math.ceil(y + radius))
-    for (let py = y0; py <= y1; py++) {
-      for (let px = x0; px <= x1; px++) {
-        const dx = px + 0.5 - x
-        const dy = py + 0.5 - y
-        if (dx * dx + dy * dy > r2) continue
-        const i = (py * width + px) * 4
-        data[i] = rgb[0]
-        data[i + 1] = rgb[1]
-        data[i + 2] = rgb[2]
-        data[i + 3] = 255
-      }
-    }
-  }
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1]!
-    const b = points[i]!
-    const dx = b.x - a.x
-    const dy = b.y - a.y
-    const len = Math.hypot(dx, dy)
-    if (!(len > 1e-6)) continue
-    const steps = Math.max(1, Math.ceil(len))
-    for (let s = 0; s <= steps; s++) {
-      const t = s / steps
-      const dist = traveled + t * len
-      if (dash) {
-        const period = dash[0] + dash[1]
-        const phase = ((dist % period) + period) % period
-        if (phase > dash[0]) continue
-      }
-      stamp(a.x + dx * t, a.y + dy * t)
-    }
-    traveled += len
-  }
-}
 
 function paintRun(
   ctx: CanvasRenderingContext2D,
@@ -1416,64 +1562,8 @@ function paintMeshLines(
     canvas.width,
     canvas.height,
   )
-  if (layer.shading === 'technical') {
-    // QUALITY-5 §3.5: stroke after resolve with no coverage AA into the fill.
-    const image = ctx.getImageData(0, 0, canvas.width, canvas.height)
-    for (const run of runs) {
-      const rgb = parseCssRgb(run.css)
-      if (!rgb) continue
-      paintRunCrisp(image.data, canvas.width, canvas.height, run.points, run.hidden, rgb, run.width, scale, run.dashOffset)
-    }
-    ctx.putImageData(image, 0, 0)
-    snapTechnicalInk(ctx, canvas.width, canvas.height)
-  } else {
-    for (const run of runs) paintRun(ctx, run.points, run.hidden, run.css, run.width, scale, run.dashOffset)
-    ctx.setLineDash([])
-  }
-}
-
-function snapTechnicalInk(ctx: CanvasRenderingContext2D, width: number, height: number) {
-  const image = ctx.getImageData(0, 0, width, height)
-  const data = image.data
-  const at = (x: number, y: number) => (y * width + x) * 4
-  const dist = (i: number, rgb: readonly [number, number, number]) =>
-    Math.abs(data[i]! - rgb[0]) + Math.abs(data[i + 1]! - rgb[1]) + Math.abs(data[i + 2]! - rgb[2])
-  const nearExact = (i: number, rgb: readonly [number, number, number]) => dist(i, rgb) <= 6
-  const next = new Uint8ClampedArray(data)
-  for (let y = 1; y < height - 1; y++) {
-    for (let x = 1; x < width - 1; x++) {
-      const i = at(x, y)
-      if (data[i + 3]! === 0) continue
-      const toInk = dist(i, LOOK_INK)
-      const toHidden = dist(i, LOOK_HIDDEN)
-      if (toInk > 36 && toHidden > 36) continue
-      let inkN = false
-      let hidN = false
-      for (const [dx, dy] of [
-        [1, 0],
-        [-1, 0],
-        [0, 1],
-        [0, -1],
-      ] as const) {
-        const j = at(x + dx, y + dy)
-        if (nearExact(j, LOOK_INK)) inkN = true
-        if (nearExact(j, LOOK_HIDDEN)) hidN = true
-      }
-      if (inkN && toInk <= 36 && toInk <= toHidden) {
-        next[i] = LOOK_INK[0]
-        next[i + 1] = LOOK_INK[1]
-        next[i + 2] = LOOK_INK[2]
-        next[i + 3] = 255
-      } else if (hidN && toHidden <= 36) {
-        next[i] = LOOK_HIDDEN[0]
-        next[i + 1] = LOOK_HIDDEN[1]
-        next[i + 2] = LOOK_HIDDEN[2]
-        next[i + 3] = 255
-      }
-    }
-  }
-  data.set(next)
-  ctx.putImageData(image, 0, 0)
+  for (const run of runs) paintRun(ctx, run.points, run.hidden, run.css, run.width, scale, run.dashOffset)
+  ctx.setLineDash([])
 }
 
 function uniformBytes(data: Uint8ClampedArray): { r: number; g: number; b: number; a: number } | null {
@@ -1753,7 +1843,14 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
     const owner = node.sharp ? -(ownerId + 1) : ownerId
     const opacity = (instance.opacity ?? 1) * node.opacity
     if (node.mesh.type === 'model') {
-      for (const prim of buildModel(node)) {
+      const modelPrims = buildModel(node)
+      const p1Enabled = process.env.FLEX_P1_MODEL !== '0'
+      const splitSubOwners = p1Enabled && !layer.dof
+      const applyPrimShape = p1Enabled && (lookDrawsLines(layer.shading) || node.stroke !== 'none')
+      const multiPartModel = modelPrims.length > 1
+      const hasExplicitFill = Boolean(node.attr?.fill && node.attr.fill.trim() !== '')
+      let firstPrim = true
+      for (const prim of modelPrims) {
         if (prim.lines) {
           batches.push({
             positions: prim.positions,
@@ -1820,6 +1917,9 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
           })
           continue
         }
+        const primOwnerId = !splitSubOwners || firstPrim ? ownerId : nextOwner++
+        firstPrim = false
+        const primOwner = node.sharp ? -(primOwnerId + 1) : primOwnerId
         const painted = prim.map || prim.colors
           ? { positions: prim.positions, normals: prim.normals, indices: prim.indices }
           : { positions: prim.positions, normals: prim.normals, indices: prim.indices }
@@ -1829,6 +1929,22 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
         const scalars = surfaceScalars(authored, prim)
         const glass = (authored?.kind ?? prim.shade) === 'glass'
         const glow = authored?.emissive ? emissiveBytes(authored.emissive) : null
+        let creaseFillRgb: [number, number, number] | undefined
+        if (p1Enabled) {
+          if (authored?.color) {
+            const [cr, cg, cb] = fillBytes(authored.color, 1)
+            creaseFillRgb = [cr, cg, cb]
+          } else if (hasExplicitFill) {
+            const [cr, cg, cb] = fillBytes(node.fill, 1)
+            creaseFillRgb = [cr, cg, cb]
+          } else {
+            creaseFillRgb = [prim.color[0], prim.color[1], prim.color[2]]
+          }
+        }
+        const scaleOverride =
+          p1Enabled && multiPartModel && prim.shape && prim.shape.spanRadius > 0
+            ? Math.min(1, Math.max(0.55, Math.sqrt(prim.shape.spanRadius / 90)))
+            : undefined
         batches.push({
           positions: painted.positions,
           normals: painted.normals,
@@ -1857,7 +1973,12 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
           toLayer: instance.toLayer,
           originX: o.x,
           originY: o.y,
-          ...meshLineFields(node, opacity, painted.positions, painted.indices, owner, layer.shading),
+          ...meshLineFields(node, opacity, painted.positions, painted.indices, primOwner, layer.shading, {
+            fillRgb: creaseFillRgb,
+            scaleOverride,
+            shape: prim.shape,
+            applyShape: applyPrimShape,
+          }),
         })
       }
       continue

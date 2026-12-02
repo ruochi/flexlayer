@@ -801,4 +801,56 @@ describe('软件光栅', () => {
     expect(cylNrm[0]).toBeCloseTo(cylNrm[vLast * 3]!, 4)
     expect(cylNrm[2]).toBeCloseTo(cylNrm[vLast * 3 + 2]!, 4)
   })
+
+  it('inferPrimShape 旋转不变识别完整球体、任意轴圆柱、球冠透镜与直角盒子', async () => {
+    const THREE = await import('three')
+    const { fromThree } = await import('./three.js')
+    const { computeAutoNormals, inferPrimShape } = await import('./software-mesh.js')
+
+    const classify = (obj: unknown) => {
+      const prim = fromThree(obj)[0]!
+      const count = Math.floor(prim.positions.length / 3)
+      const idx = prim.indices ?? Uint32Array.from({ length: count }, (_, i) => i)
+      const nrm = prim.normals ?? computeAutoNormals(prim.positions, idx)
+      return inferPrimShape(prim.positions, nrm, idx)
+    }
+
+    // 1. Full closed SphereGeometry -> form='sphere' with analytic outline
+    const sphereMesh = new THREE.Mesh(new THREE.SphereGeometry(2.5, 24, 16), new THREE.MeshStandardMaterial())
+    sphereMesh.position.set(3, -1, 4)
+    const sShape = classify(sphereMesh)
+    expect(sShape.form).toBe('sphere')
+    expect(sShape.outline).not.toBeNull()
+    expect(sShape.outline!.r).toBeCloseTo(2.5, 1)
+
+    // 2. Arbitrary 3D-rotated CylinderGeometry -> form='cylinder' with exact 3D tilted axis
+    const cylMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.8, 0.8, 2.2, 32), new THREE.MeshStandardMaterial())
+    cylMesh.rotation.set(1.1, 0.4, 0.65)
+    const cShape = classify(cylMesh)
+    expect(cShape.form).toBe('cylinder')
+    expect(cShape.outline).toBeNull()
+    expect(cShape.axis).toBeDefined()
+    const expectedAxis = new THREE.Vector3(0, 1, 0).applyEuler(cylMesh.rotation).normalize()
+    const dotAxis = Math.abs(
+      cShape.axis![0]! * expectedAxis.x +
+      cShape.axis![1]! * expectedAxis.y +
+      cShape.axis![2]! * expectedAxis.z,
+    )
+    expect(dotAxis).toBeGreaterThan(0.998)
+
+    // 3. Partial spherical lens cap (thetaLength = 0.38*PI) -> form='sphere' WITHOUT false full-sphere outline
+    const capMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(1.2, 24, 14, 0, Math.PI * 2, 0, Math.PI * 0.38),
+      new THREE.MeshStandardMaterial(),
+    )
+    const capShape = classify(capMesh)
+    expect(capShape.form).toBe('sphere')
+    expect(capShape.outline).toBeNull()
+
+    // 4. BoxGeometry -> form='flat'
+    const boxMesh = new THREE.Mesh(new THREE.BoxGeometry(3, 1, 2), new THREE.MeshStandardMaterial())
+    const bShape = classify(boxMesh)
+    expect(bShape.form).toBe('flat')
+    expect(bShape.outline).toBeNull()
+  })
 })

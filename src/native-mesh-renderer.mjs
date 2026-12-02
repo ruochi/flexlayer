@@ -73,6 +73,13 @@ export function rasterizeFill(config, batches, grounds = []) {
     hasAlbedo: !!batch.albedoMap,
     hasLines: !!batch.lines,
     form: batch.form || undefined,
+    axisX: batch.axis?.[0],
+    axisY: batch.axis?.[1],
+    axisZ: batch.axis?.[2],
+    inkEnabled: batch.inkEnabled || undefined,
+    inkOutline: batch.inkOutline || undefined,
+    inkCrease: batch.inkCrease || undefined,
+    inkHidden: batch.inkHidden || undefined,
     lineMargin: batch.lines
       ? Math.max(batch.lines.widths[0], batch.lines.widths[1], batch.lines.widths[2], batch.lines.halo)
       : 0,
