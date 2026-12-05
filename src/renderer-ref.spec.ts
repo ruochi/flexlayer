@@ -36,6 +36,19 @@ describe('CI 用哪个渲染器 ref', () => {
     ).toBe('941901d74bc84c3dc501553f902cee2aaf942808')
   })
 
+  it('cursor 发布分支同样用 BUILD.json 记的提交', () => {
+    const buildPath = buildFile({
+      'flexlayer-render.darwin-arm64.node': { commit: '941901d74bc84c3dc501553f902cee2aaf942808' },
+    })
+    expect(
+      resolveRendererRef({
+        headRef: 'cursor/release-addons-941901d-abb3',
+        buildPath,
+        hasRemoteBranch: () => true,
+      }),
+    ).toBe('941901d74bc84c3dc501553f902cee2aaf942808')
+  })
+
   it('清单里三份提交不一致时失败，而不是挑一份', () => {
     const buildPath = buildFile({
       'flexlayer-render.darwin-arm64.node': { commit: 'a'.repeat(40) },
