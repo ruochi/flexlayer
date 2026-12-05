@@ -22,7 +22,7 @@ function artifacts(overrides: Record<string, { commit?: string; engine?: string;
   for (const name of NAMES) {
     const dir = join(root, name)
     mkdirSync(dir, { recursive: true })
-    const record = { commit: 'a'.repeat(40), engine: 'flexlayer-render/0.0.2+cap1080', dirty: false, ...overrides[name] }
+    const record = { commit: 'a'.repeat(40), engine: 'flexlayer-render/0.0.2+unlimited', dirty: false, ...overrides[name] }
     const { body, ...entry } = record
     writeFileSync(join(dir, 'build-entry.json'), JSON.stringify(entry))
     writeFileSync(join(dir, name), body ?? name)
@@ -75,11 +75,10 @@ describe('release-verify', () => {
     expect(result.stderr).toContain('dirty tree')
   })
 
-  it('unlimited 档进不了公开仓', () => {
+  it('unlimited 档正常通过校验并写出指纹', () => {
     const root = artifacts({ [NAMES[0]]: { engine: 'flexlayer-render/0.0.2+unlimited' } })
     const result = run(root)
-    expect(result.status).toBe(1)
-    expect(result.stderr).toContain('unlimited')
+    expect(result.status, result.stderr).toBe(0)
   })
 
   it('缺一份产物时失败，并说明缺哪份', () => {

@@ -25,7 +25,7 @@ describe('预编译渲染器', () => {
     }
     const native = loadNativeRender()
     expect(native).not.toBeNull()
-    expect(native!.engine()).toMatch(/^flexlayer-render\/0\.0\.2\+cap1080$/)
+    expect(native!.engine()).toMatch(/^flexlayer-render\/0\.0\.2\+unlimited$/)
     expect(typeof native!.render).toBe('function')
     expect(typeof native!.previewSheet).toBe('function')
     expect(typeof native!.renderFrames).toBe('function')

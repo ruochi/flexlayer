@@ -1,4 +1,4 @@
-import { createCanvas, type Canvas } from '@napi-rs/canvas'
+import { createCanvas, type Canvas, type Image as CanvasImage } from '@napi-rs/canvas'
 import { fontFileFor, registeredFontFiles } from './fonts.js'
 import { checkMarkPath, markStandIn } from './glyph.js'
 import { readImageBytes } from './image.js'
@@ -37,15 +37,34 @@ type PackOptions = {
   skip3d?: boolean
 }
 
+function isSvgImage(src: string, bytes: Buffer): boolean {
+  const trimmed = src.trim()
+  const clean = trimmed.split(/[?#]/)[0]!.toLowerCase()
+  if (clean.endsWith('.svg') || /^data:image\/svg\+xml\b/i.test(trimmed)) return true
+  const head = bytes.subarray(0, 512).toString('utf8').trimStart().toLowerCase()
+  return head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))
+}
+
+function takeSvgCanvas(bitmap: Canvas | CanvasImage, naturalWidth: number, naturalHeight: number): Canvas {
+  if ('getContext' in bitmap) return bitmap
+  const rw = Math.max(1, Math.min(8192, Math.round(naturalWidth || bitmap.width || 1)))
+  const rh = Math.max(1, Math.min(8192, Math.round(naturalHeight || bitmap.height || 1)))
+  const canvas = createCanvas(rw, rh)
+  const ctx = canvas.getContext('2d')
+  ctx.drawImage(bitmap, 0, 0, rw, rh)
+  return canvas
+}
+
 /**
  * 把排版结果收成插件能画的纯数据。
- * 图片是原文字节，脚本画布是 RGBA，网格帧也是 RGBA。字体只传文件路径。
+ * 图片是原文字节（SVG 按目标分辨率预先栅格化），脚本画布是 RGBA，网格帧也是 RGBA。字体只传文件路径。
  */
 export function packPaintTree(doc: LayerDocument, options: PackOptions): PackedPaint {
   const images: PackedImage[] = []
   const rasters: PackedRaster[] = []
   const fonts = new Map<string, string>()
   const imageIds = new Map<string, string>()
+  const svgRasterIds = new Map<string, string>()
   let imageSeq = 0
   let rasterSeq = 0
 
@@ -74,10 +93,17 @@ export function packPaintTree(doc: LayerDocument, options: PackOptions): PackedP
   walkFonts(doc.root)
   for (const file of registeredFontFiles()) fonts.set(file.family, file.path)
 
-  const takeImage = (src: string, naturalWidth: number, naturalHeight: number) => {
+  const takeImage = (src: string, naturalWidth: number, naturalHeight: number, bitmap?: Canvas | CanvasImage) => {
     const cached = imageIds.get(src)
     if (cached) return { id: cached, naturalWidth, naturalHeight }
+    const svgCached = svgRasterIds.get(src)
+    if (svgCached) return { id: svgCached, naturalWidth, naturalHeight }
     const bytes = readImageBytes(src, options.baseDir)
+    if (bitmap && isSvgImage(src, bytes)) {
+      const id = takeRaster(takeSvgCanvas(bitmap, naturalWidth, naturalHeight))
+      svgRasterIds.set(src, id)
+      return { id, naturalWidth, naturalHeight }
+    }
     const id = `img${++imageSeq}`
     imageIds.set(src, id)
     images.push({ id, bytes })
@@ -204,7 +230,7 @@ export function packPaintTree(doc: LayerDocument, options: PackOptions): PackedP
         try {
           const naturalW = node.bitmap && 'width' in node.bitmap ? node.bitmap.width : node.width
           const naturalH = node.bitmap && 'height' in node.bitmap ? node.bitmap.height : node.height
-          const taken = takeImage(src, naturalW, naturalH)
+          const taken = takeImage(src, naturalW, naturalH, node.bitmap ?? undefined)
           out.imageId = taken.id
           out.naturalWidth = taken.naturalWidth
           out.naturalHeight = taken.naturalHeight

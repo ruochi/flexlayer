@@ -1,12 +1,9 @@
 name: release binaries
 
-# Builds the capped addons for the three release platforms from one renderer
-# commit, records that commit in BUILD.json, and opens a pull request that
-# carries them into `native/flexlayer-render/`.
-#
-# Only the capped channel is built here. The `unlimited` channel is the server
-# build; it is produced in the private renderer repository and never compiled
-# or uploaded from this public one.
+# Builds the unlimited release addons for the three platforms from one renderer
+# commit in the private `ruochi/flexlayer-render` repo, records that commit in
+# `BUILD.json`, and opens a pull request that carries them into
+# `native/flexlayer-render/`.
 #
 # The renderer is private, so RENDER_REPO_TOKEN has to be a fine-grained PAT with
 # read access to ruochi/flexlayer-render only.
@@ -74,7 +71,7 @@ jobs:
           git rev-parse HEAD > "$RUNNER_TEMP/render-commit.txt"
           if [ -n "$(git status --porcelain)" ]; then echo 'dirty' > "$RUNNER_TEMP/render-dirty.txt"; fi
           cat "$RUNNER_TEMP/render-commit.txt"
-      - name: build capped
+      - name: build addons
         working-directory: renderer
         shell: bash
         run: |
@@ -88,7 +85,7 @@ jobs:
           dirty=$(test -f "$RUNNER_TEMP/render-dirty.txt" && echo 1 || echo 0)
           # The record has to come from the binary itself: the publish job
           # matches it against BUILD.json, so a guessed engine would verify
-          # nothing. Any `+unlimited` string means the wrong channel was built.
+          # nothing. Keep engine() recorded verbatim for the manifest check.
           node -e "
             const fs = require('fs');
             const path = require('path');
@@ -100,10 +97,6 @@ jobs:
             const engine = typeof addon.engine === 'function' ? String(addon.engine()) : '';
             if (!engine) {
               console.error('this binary exposes no engine()');
-              process.exit(1);
-            }
-            if (engine.includes('+unlimited')) {
-              console.error('this job builds the capped channel, got ' + engine);
               process.exit(1);
             }
             fs.writeFileSync('build-entry.json', JSON.stringify({ commit, dirty, engine }, null, 2) + '\n');
@@ -175,8 +168,8 @@ jobs:
             exit 1
           fi
       # Validate before touching the tree: the three records have to name one
-      # commit and one capped engine, and a mixed set must not reach a branch.
-      - name: validate the capped channel
+      # commit and one engine, and a mixed set must not reach a branch.
+      - name: validate the release addons
         working-directory: public
         shell: bash
         run: node scripts/release-verify.mjs ../out ../build-manifest.json
@@ -197,8 +190,8 @@ jobs:
       # export-binary clears `native/flexlayer-render/`, writes the three
       # binaries, the generated files, and the loader. It reads the engines from
       # `build-manifest.json` because one Linux job cannot load the darwin or
-      # win32 addon, refuses an unlimited engine on its own, and stamps each
-      # record with the binary's sha256 so `addon-integrity` can verify bytes.
+      # win32 addon, and stamps each record with the binary's sha256 so
+      # `addon-integrity` can verify bytes.
       - name: export into the public tree
         shell: bash
         run: node renderer/scripts/export-binary.mjs public "$GITHUB_WORKSPACE/build-manifest.json" "$GITHUB_WORKSPACE/stage"
@@ -239,14 +232,14 @@ jobs:
             echo "the public tree already carries this build"
             exit 0
           fi
-          git commit -m "release: capped addons from renderer ${commit:0:7}"
+          git commit -m "release: addons from renderer ${commit:0:7}"
           git push origin "$branch"
           body=$(printf '%s\n' \
             "Built by \`release binaries\` from \`ruochi/flexlayer-render@${commit}\`." \
             "" \
-            "The three binaries and \`BUILD.json\` in \`native/flexlayer-render/\` are one capped build. \`addon-hash\` loaded this set and matched \`engine()\` against the manifest before the branch was pushed. The unlimited channel is not here: it is built and kept in the private repository.")
+            "The three binaries and \`BUILD.json\` in \`native/flexlayer-render/\` are one build. \`addon-hash\` loaded this set and matched \`engine()\` against the manifest before the branch was pushed.")
           gh pr create --base main --head "$branch" \
-            --title "release: capped addons from renderer ${commit:0:7}" \
+            --title "release: addons from renderer ${commit:0:7}" \
             --body "$body" || true
       - uses: actions/upload-artifact@v4
         with:

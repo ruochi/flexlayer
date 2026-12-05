@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createCanvas, loadImage } from '@napi-rs/canvas'
 import { afterEach, describe, expect, it } from 'vitest'
 import { layoutSync, prepareAssets, readLayerRoot } from './layout.js'
@@ -46,9 +49,9 @@ describe('native 绘制', () => {
     expect(() => painterMode()).toThrow(/移除/)
   })
 
-  it('实心矩形出图，超长边拒绝', async () => {
+  it('实心矩形、2000px 大画布、SVG 与平滑缩图均可出图', async () => {
     const native = loadNativeRender()
-    if (!native?.render || !String(native.engine()).includes('+cap1080')) return
+    if (!native?.render) return
     delete process.env.FLEXLAYER_PAINTER
     expect(painterMode()).toBe('native')
     const rust = await renderLayer(scene)
@@ -61,20 +64,20 @@ describe('native 绘制', () => {
     expect(channel(rustPx.data, 32, 8, 9, 0)).toBeGreaterThan(200)
     expect(channel(rustPx.data, 32, 8, 9, 1)).toBeLessThan(30)
 
-    const refused = native.render(
+    const large = native.render(
       JSON.stringify({
-        width: 2000,
+        width: 2048,
         height: 40,
         scale: 1,
         background: '#fff',
-        root: { kind: 'layer', x: 0, y: 0, width: 2000, height: 40, opacity: 1, children: [] },
+        root: { kind: 'layer', x: 0, y: 0, width: 2048, height: 40, opacity: 1, children: [] },
       }),
       [],
       [],
       false,
     )
-    expect(refused.png == null || Buffer.from(refused.png).length === 0).toBe(true)
-    expect(refused.issues.some((issue) => issue.code === 'output-limit' && issue.level === 'error')).toBe(true)
+    expect(large.png != null && Buffer.from(large.png).length > 0).toBe(true)
+    expect(large.issues.some((issue) => issue.level === 'error')).toBe(false)
 
     const text = `<layer width="180" height="64" background="#ffffff"><h1 style="font-size:32px; color:#111">Hello</h1></layer>`
     const rustText = await renderLayer(text)
@@ -85,14 +88,42 @@ describe('native 绘制', () => {
     let dark = 0
     for (let i = 0; i < b.data.length; i += 4) if ((b.data[i]! + b.data[i + 1]! + b.data[i + 2]!) < 200) dark += 1
     expect(dark).toBeGreaterThan(20)
+
+    const dir = mkdtempSync(join(tmpdir(), 'flexlayer-img-'))
+    try {
+      const svgPath = join(dir, 'red.svg')
+      writeFileSync(svgPath, `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" fill="#e11d48"/></svg>`)
+      const svgRes = await renderLayer(`<layer width="40" height="40" background="#000000"><img src="${svgPath}" style="width:24px; height:24px" /></layer>`)
+      const svgPx = await pixels(svgRes.png)
+      expect(channel(svgPx.data, 40, 12, 12, 0)).toBeGreaterThan(200)
+      expect(channel(svgPx.data, 40, 12, 12, 1)).toBeLessThan(60)
+
+      const c = createCanvas(64, 64)
+      const cctx = c.getContext('2d')
+      for (let x = 0; x < 64; x++) {
+        cctx.fillStyle = x % 2 === 0 ? '#000000' : '#ffffff'
+        cctx.fillRect(x, 0, 1, 64)
+      }
+      const stripePath = join(dir, 'stripes.png')
+      writeFileSync(stripePath, c.toBuffer('image/png'))
+      const scaled = await renderLayer(`<layer width="16" height="16" background="#ffffff"><img src="${stripePath}" style="width:16px; height:16px" /></layer>`)
+      const spx = await pixels(scaled.png)
+      const midR = channel(spx.data, 16, 8, 8, 0)
+      expect(midR).toBeGreaterThanOrEqual(95)
+      expect(midR).toBeLessThanOrEqual(160)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
-  it('预览拼图超长边也拿不到图', async () => {
+  it('预览拼图超过 1920 也能正常渲染', async () => {
     const native = loadNativeRender()
-    if (!native?.previewSheet || !String(native.engine()).includes('+cap1080')) return
+    if (!native?.previewSheet) return
     process.env.FLEXLAYER_PAINTER = 'native'
     const source = `<layer id="page" width="2000" height="80" background="#ffffff"><preview of="#page" show="checker" /></layer>`
-    await expect(renderPreview(source)).rejects.toThrow(/1920|超过/)
+    const png = await renderPreview(source)
+    expect(png).not.toBeNull()
+    expect(png!.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
   })
 })
 

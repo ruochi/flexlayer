@@ -1,5 +1,5 @@
 /**
- * Validate the three capped artifacts a `release binaries` run uploaded and
+ * Validate the three release artifacts a `release binaries` run uploaded and
  * write them as one BUILD.json.
  *
  *   node scripts/release-verify.mjs <artifact-root> <out-file>
@@ -7,9 +7,7 @@
  * `<artifact-root>` is the directory `actions/download-artifact` wrote: one
  * subdirectory per addon name, each holding the `.node` and its
  * `build-entry.json`. The run fails when the three records name different
- * commits, report different engines, come from a dirty tree, or when any of
- * them is the unlimited channel. Only the capped channel may reach this
- * repository; the unlimited server build never leaves the private one.
+ * commits, report different engines, or come from a dirty tree.
  *
  * Each record also gets the binary's `sha256`. `engine()` is a string the
  * addon prints about itself, so two different builds can share it; the digest
@@ -44,7 +42,6 @@ for (const name of RELEASE) {
   if (!entry.commit) fail(`${name} names no commit`)
   if (entry.dirty) fail(`${name} was built from a dirty tree`)
   if (typeof entry.engine !== 'string' || entry.engine === '') fail(`${name} reports no engine()`)
-  if (entry.engine.includes('+unlimited')) fail(`${name} is the unlimited channel (${entry.engine})`)
   let digest
   try {
     digest = sha256(join(root, name, name))
@@ -65,4 +62,4 @@ if (engines.size !== 1) {
 }
 
 writeFileSync(resolve(outFile), `${JSON.stringify({ binaries }, null, 2)}\n`)
-console.log(`capped addons from ${[...commits][0]} (${[...engines][0]})`)
+console.log(`release addons from ${[...commits][0]} (${[...engines][0]})`)
