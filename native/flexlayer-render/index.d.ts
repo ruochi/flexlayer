@@ -195,6 +195,13 @@ export interface FillBatch {
   matcap?: string
   /** `sphere`, `cylinder`, or omitted (`flat`). Toon and manga follow the curve. */
   form?: string
+  axisX?: number
+  axisY?: number
+  axisZ?: number
+  inkEnabled?: boolean
+  inkOutline?: Array<number>
+  inkCrease?: Array<number>
+  inkHidden?: Array<number>
   bloomRadius?: number
   whiteCore?: number
 }
@@ -665,11 +672,7 @@ export declare function renderFrames(frames: Array<FramePaint>, wantRgba?: boole
 export declare function previewSheet(json: string, images?: Array<ImageBytes> | undefined | null, rasters?: Array<RasterBytes> | undefined | null): RenderOut
 /** 把各帧 PNG 排成联系表。超过这一档的成片长边时拒绝。 */
 export declare function contactSheet(pngs: Array<Buffer>): Buffer
-/**
- * Identifies this addon and which size tier it was built with.
- * `+cap1080` refuses a delivered long edge above 1920.
- * `+unlimited` is the server build and is never exported.
- */
+/** Identifies this addon and its build tier (`unlimited` up to 16384px). */
 export declare function engine(): string
 /**
  * One solid PNG, so Node can take bytes from the addon.

@@ -1,22 +1,22 @@
 {
   "binaries": {
     "flexlayer-render.darwin-arm64.node": {
-      "commit": "b7aacd3738303cfbc6df1981a9fe13751cfe32f4",
+      "commit": "206e431837808ecc95346eea6a0790ee58612164",
       "dirty": false,
-      "engine": "flexlayer-render/0.0.2+cap1080",
-      "sha256": "d5922d720823369908603ac3e65a31cba3e20ddc291a08e5a7ede71da24d1f40"
+      "engine": "flexlayer-render/0.0.2+unlimited",
+      "sha256": "e6978463459dea9ff5687b366059556823127bc95b1e28d90439fe5f892a012b"
     },
     "flexlayer-render.linux-x64-gnu.node": {
-      "commit": "b7aacd3738303cfbc6df1981a9fe13751cfe32f4",
+      "commit": "206e431837808ecc95346eea6a0790ee58612164",
       "dirty": false,
-      "engine": "flexlayer-render/0.0.2+cap1080",
-      "sha256": "f9ceb8a527829ba57f661777dc1beb17c3e9603bc745810e217136b162a5b02e"
+      "engine": "flexlayer-render/0.0.2+unlimited",
+      "sha256": "6d0cfb7ce9cb98f4cd9823b256ac69d281464edca97578da713095d8ffa05a3c"
     },
     "flexlayer-render.win32-x64-msvc.node": {
-      "commit": "b7aacd3738303cfbc6df1981a9fe13751cfe32f4",
+      "commit": "206e431837808ecc95346eea6a0790ee58612164",
       "dirty": false,
-      "engine": "flexlayer-render/0.0.2+cap1080",
-      "sha256": "752111834992ae5435920c2e4b35783503eb7fdd2de71e3eed7e141d50204395"
+      "engine": "flexlayer-render/0.0.2+unlimited",
+      "sha256": "d51ea71a5d37970975df83bfcba0768bbd7003e588c16509b2fa3e158229d524"
     }
   }
 }
