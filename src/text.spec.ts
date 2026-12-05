@@ -295,4 +295,36 @@ describe('行内空白', () => {
     expect(drawn.center).toBeLessThan(80)
     expect(Math.abs(drawn.aspect - reference.aspect)).toBeLessThan(0.35)
   })
+
+  it('white-space:nowrap + text-overflow:ellipsis 按固定宽或 flex:1 槽位省略截断', async () => {
+    if (!hasFont) return
+    const doc = await layoutSource(
+      `<layer width="300" height="140" safe="0">` +
+        `<p style="width:90px; font-size:16px; white-space:nowrap; text-overflow:ellipsis">这是一段非常非常长的标题文本</p>` +
+        `<div style="display:flex; width:160px; gap:8px; align-items:center">` +
+        `<p style="flex:1; font-size:14px; white-space:nowrap; text-overflow:ellipsis">弹性列里的超长标题内容不会被撑破</p>` +
+        `<p style="font-size:12px; white-space:nowrap">L99</p>` +
+        `</div>` +
+      `</layer>`,
+      process.cwd(),
+    )
+    const pNode = doc.root.children[0]
+    expect(pNode?.kind).toBe('text')
+    if (pNode?.kind === 'text') {
+      const txt = pNode.textLayout.lines.map((l) => l.segments.map((s) => s.text).join('')).join('')
+      expect(txt.endsWith('…')).toBe(true)
+      expect(pNode.width).toBeLessThanOrEqual(90 + 0.5)
+    }
+    const row = doc.root.children[1]
+    expect(row?.kind).toBe('flex')
+    if (row?.kind === 'flex') {
+      const flexText = row.children[0]
+      expect(flexText?.kind).toBe('text')
+      if (flexText?.kind === 'text') {
+        const txt = flexText.textLayout.lines.map((l) => l.segments.map((s) => s.text).join('')).join('')
+        expect(txt.endsWith('…')).toBe(true)
+      }
+    }
+    expect(doc.issues.some((i) => i.code === 'text-overflow')).toBe(false)
+  })
 })

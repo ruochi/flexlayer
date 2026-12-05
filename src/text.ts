@@ -872,12 +872,82 @@ export type LayoutTextOptions = {
   fixedWidth?: number
   fixedHeight?: number
   nowrap?: boolean
+  ellipsis?: boolean
   textWrap?: 'balance' | 'wrap'
   lineHeightRatio: number
   /** 绝对行高。写了就不再乘字号。 */
   lineHeightPx?: number
   fontSize: number
   writingMode?: 'horizontal-tb' | 'vertical-rl'
+}
+
+function truncateLineEllipsis(lineUnits: Unit[], limit: number): Unit[] {
+  if (lineWidth(lineUnits) <= limit + 1e-3) return lineUnits
+  const nonAtom = [...lineUnits].reverse().find((u) => !u.atom) ?? lineUnits[0]
+  if (!nonAtom) return []
+  const ellStyle: TextRunStyle = { ...nonAtom.style }
+  const ellW = measureTextWidth('…', ellStyle)
+  if (limit < ellW - 1e-3) return []
+
+  const avail = Math.max(0, limit - ellW)
+  const kept: Unit[] = []
+  let accW = 0
+  let lastOwner = nonAtom.owner
+  for (const u of lineUnits) {
+    if (u.atom) break
+    if (accW + u.width <= avail + 1e-3) {
+      kept.push(u)
+      accW += u.width
+      lastOwner = u.owner ?? lastOwner
+      continue
+    }
+    const chars = Array.from(u.text)
+    const remain = avail - accW
+    let lo = 0
+    let hi = chars.length
+    let best = ''
+    let bestW = 0
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1
+      const slice = chars.slice(0, mid).join('')
+      const w = measureTextWidth(slice, u.style)
+      if (w <= remain + 1e-3) {
+        best = slice
+        bestW = w
+        lo = mid + 1
+      } else {
+        hi = mid - 1
+      }
+    }
+    if (best.length > 0) {
+      kept.push({ ...u, text: best, width: bestW, isSpace: best.trim() === '' })
+      lastOwner = u.owner ?? lastOwner
+    }
+    break
+  }
+
+  while (kept.length > 0 && kept[kept.length - 1]!.isSpace) kept.pop()
+  if (kept.length > 0) {
+    const tail = kept[kept.length - 1]!
+    const trimmed = tail.text.replace(/\s+$/, '')
+    if (!trimmed) {
+      kept.pop()
+    } else if (trimmed !== tail.text) {
+      kept[kept.length - 1] = { ...tail, text: trimmed, width: measureTextWidth(trimmed, tail.style) }
+    }
+  }
+  const ellStyleFinal: TextRunStyle = kept.length > 0 ? { ...kept[kept.length - 1]!.style } : ellStyle
+  kept.push({
+    text: '…',
+    style: ellStyleFinal,
+    width: measureTextWidth('…', ellStyleFinal),
+    glueLeft: false,
+    glueRight: false,
+    isSpace: false,
+    owner: lastOwner,
+    canBreakBefore: false,
+  })
+  return kept
 }
 
 function emptyTextLayout(fontSize: number): TextLayoutResult {
@@ -1031,6 +1101,8 @@ export function layoutText(opts: LayoutTextOptions): TextLayoutResult {
     opts.fixedWidth ??
     opts.maxWidth ??
     (opts.nowrap ? Infinity : paragraphGroups.reduce((m, g) => m + lineWidth(g), 0))
+  const wantEllipsis = Boolean(opts.ellipsis && opts.nowrap && Number.isFinite(effectiveMax))
+  if (wantEllipsis) minUnit = 0
 
   let autoWrap = false
   for (const group of paragraphGroups) {
@@ -1039,7 +1111,8 @@ export function layoutText(opts: LayoutTextOptions): TextLayoutResult {
       autoWrap = true
     }
     if (opts.nowrap || effectiveMax === Infinity) {
-      allLines.push(glueUnits(group))
+      const glued = glueUnits(group)
+      allLines.push(wantEllipsis ? truncateLineEllipsis(glued, effectiveMax) : glued)
     } else if (opts.textWrap === 'wrap') {
       allLines.push(...wrapParagraph(group, effectiveMax))
     } else {

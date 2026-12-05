@@ -14,7 +14,7 @@ import { collectFilters, mergeFilters, type FilterIssue } from './filter.js'
 import { imageInk, peekLayerImage, preloadLayerImageSync, preloadLayerImagesSync, parseObjectFit, parseObjectPosition } from './image.js'
 import type { LayerNode } from './parse.js'
 import { parseLayer } from './parse.js'
-import { DEFAULT_FONT_FAMILY, ensureBuiltinFontsSync, primaryFontFamily, registerFontsFromDocumentSync } from './fonts.js'
+import { DEFAULT_FONT_FAMILY, ensureBuiltinFontsSync, fontCoversCodePoint, primaryFontFamily, registerFontsFromDocumentSync } from './fonts.js'
 import { classAttr, ICON_FONT_FAMILY, symbolsClassOf } from './icons.js'
 import { materialize } from './components.js'
 import { catmullRomPath } from './curve.js'
@@ -1208,6 +1208,49 @@ function chromeY(padding: Edges, border: BoxBorder | undefined): number {
   return inset.top + inset.bottom
 }
 
+function isBorderBox(style: Record<string, string>): boolean {
+  return style['box-sizing']?.trim().toLowerCase() === 'border-box'
+}
+
+function contentBoxSize(raw: number | undefined, chrome: number, borderBox: boolean): number | undefined {
+  if (raw == null) return undefined
+  return borderBox ? Math.max(0, raw - chrome) : raw
+}
+
+function isSkippedGlyphCheckCp(cp: number): boolean {
+  return (
+    cp <= 0x20 ||
+    cp === 0x00a0 ||
+    cp === 0x00ad ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    cp === 0xfeff ||
+    cp === 0xfffc ||
+    cp === 0xfe0e ||
+    cp === 0xfe0f
+  )
+}
+
+function collectMissingGlyphs(segments: TextSegment[]): string[] {
+  const missing: string[] = []
+  const seen = new Set<number>()
+  for (const seg of segments) {
+    if (seg.atom) continue
+    const fam = seg.style.fontFamily.trim()
+    if (fam === ICON_FONT_FAMILY || fam === 'STIXTwoMath') continue
+    for (const ch of seg.text) {
+      const cp = ch.codePointAt(0)
+      if (cp == null || isSkippedGlyphCheckCp(cp) || seen.has(cp)) continue
+      const covered = fontCoversCodePoint(fam, seg.style.fontWeight, cp)
+      if (covered === false) {
+        seen.add(cp)
+        missing.push(`${ch} (U+${cp.toString(16).toUpperCase().padStart(4, '0')})`)
+        if (missing.length >= 8) return missing
+      }
+    }
+  }
+  return missing
+}
+
 /** 纯几何范围，不含描边。水平或垂直线的高或宽可以是 0。 */
 function lineBounds(geom: LineGeometry, ctx?: LayoutContext): Box {
   if (geom.kind === 'line') {
@@ -1363,12 +1406,20 @@ function layoutTextBox(node: LayerNode, ctx: LayoutContext, contentWidthLimit?: 
     },
   )
   const paintedSegments = sanitizeTextPaints(segments, ctx)
+  const appearance = readHtmlAppearance(style)
+  applyCssBackground(appearance, style, ctx)
+  const borderBox = isBorderBox(style)
+  const boxPadX = chromeX(appearance.padding, appearance.border)
+  const boxPadY = chromeY(appearance.padding, appearance.border)
+
   const nowrap = style['white-space'] === 'nowrap' || (symbols != null && !style['white-space'])
+  const ellipsis = style['text-overflow']?.trim().toLowerCase() === 'ellipsis'
   const textWrap = style['text-wrap']?.trim().toLowerCase() === 'balance' ? 'balance' : 'wrap'
-  const fixedW = parsePx(style.width)
-  const fixedH = parsePx(style.height)
-  const maxW = parsePx(style['max-width']) ?? contentWidthLimit
-  const maxH = parsePx(style['max-height'])
+  const fixedW = contentBoxSize(parsePx(style.width), boxPadX, borderBox)
+  const fixedH = contentBoxSize(parsePx(style.height), boxPadY, borderBox)
+  const declaredMaxW = contentBoxSize(parsePx(style['max-width']), boxPadX, borderBox)
+  const maxW = declaredMaxW ?? contentWidthLimit
+  const maxH = contentBoxSize(parsePx(style['max-height']), boxPadY, borderBox)
   const writingMode = style['writing-mode']?.trim().toLowerCase()
   const vertical = writingMode === 'vertical-rl'
   if (writingMode && writingMode !== 'horizontal-tb' && writingMode !== 'vertical-rl') {
@@ -1385,8 +1436,6 @@ function layoutTextBox(node: LayerNode, ctx: LayoutContext, contentWidthLimit?: 
   const lineHeightPx = specifiedLine?.unit === 'px' ? specifiedLine.value : undefined
   const lineHeightRatio = specifiedLine == null ? fallbackRatio : specifiedLine.unit === 'ratio' ? specifiedLine.value : fontSize > 0 ? specifiedLine.value / fontSize : fallbackRatio
 
-  const appearance = readHtmlAppearance(style)
-  applyCssBackground(appearance, style, ctx)
   // split="chars" 把 translate、rotate、scale、opacity 挪到每个字上，整块盒子留在原位。
   if (node.attrs.split?.trim().toLowerCase() === 'chars') {
     appearance.opacity = 1
@@ -1402,12 +1451,24 @@ function layoutTextBox(node: LayerNode, ctx: LayoutContext, contentWidthLimit?: 
     maxWidth: vertical ? undefined : maxW,
     maxHeight: maxH,
     nowrap: vertical ? false : nowrap,
+    ellipsis: vertical ? false : ellipsis,
     textWrap,
     lineHeightRatio,
     lineHeightPx,
     fontSize,
     writingMode: vertical ? 'vertical-rl' : 'horizontal-tb',
   })
+
+  const missingGlyphs = collectMissingGlyphs(paintedSegments)
+  if (missingGlyphs.length > 0) {
+    ctx.issues.push({
+      level: 'warn',
+      code: 'missing-glyph',
+      path: ctx.pathPrefix,
+      message: `字体缺少字形：${missingGlyphs.join('、')}`,
+      hint: '换成当前字体支持的字符，或用 <font> 引入包含该字形的字体',
+    })
+  }
 
   let contentW = textLayout.contentWidth
   let contentH = textLayout.contentHeight
@@ -1554,8 +1615,11 @@ function layoutImage(node: LayerNode, ctx: LayoutContext): ImageLayoutNode {
   const objectPosition = parsedPos ?? { x: 0.5, y: 0.5 }
   const natW = bitmap?.width ?? 0
   const natH = bitmap?.height ?? 0
-  const fixedW = parsePx(style.width)
-  const fixedH = parsePx(style.height)
+  const borderBox = isBorderBox(style)
+  const padX = chromeX(appearance.padding, appearance.border)
+  const padY = chromeY(appearance.padding, appearance.border)
+  const fixedW = contentBoxSize(parsePx(style.width), padX, borderBox)
+  const fixedH = contentBoxSize(parsePx(style.height), padY, borderBox)
   let contentW: number
   let contentH: number
   if (fixedW != null && fixedH != null) {
@@ -3021,8 +3085,12 @@ function layoutFlex(node: LayerNode, ctx: LayoutContext): FlexLayoutNode {
   const wrapMode = mapWrap(style['flex-wrap'])
   const wrapping = wrapMode !== Wrap.NoWrap
 
-  const fixedW = parsePx(style.width)
-  const fixedH = parsePx(style.height)
+  const borderBox = isBorderBox(style)
+  const selfPadX = chromeX(appearance.padding, appearance.border)
+  const selfPadY = chromeY(appearance.padding, appearance.border)
+  const fixedW = contentBoxSize(parsePx(style.width), selfPadX, borderBox)
+  const fixedH = contentBoxSize(parsePx(style.height), selfPadY, borderBox)
+  const declaredMaxW = contentBoxSize(parsePx(style['max-width']), selfPadX, borderBox)
   const childNodes = node.children.filter((c) => typeof c !== 'string') as LayerNode[]
   const measures: FlexMeasure[] = []
   for (let i = 0; i < childNodes.length; i++) {
@@ -3069,7 +3137,8 @@ function layoutFlex(node: LayerNode, ctx: LayoutContext): FlexLayoutNode {
       : fixedH ?? 1e6
 
   if (direction === 'row') {
-    root.setWidth(Math.max(0, mainAvailable))
+    if (fixedW != null) root.setWidth(Math.max(0, fixedW))
+    else root.setMaxWidth(Math.max(0, declaredMaxW != null ? Math.min(ctx.maxContentWidth, declaredMaxW) : ctx.maxContentWidth))
     if (fixedH != null) root.setHeight(Math.max(0, crossAvailable))
     else if (!wrapping) root.setHeight(Math.max(0, crossAvailable === Infinity ? 0 : crossAvailable))
   } else {
@@ -3082,6 +3151,7 @@ function layoutFlex(node: LayerNode, ctx: LayoutContext): FlexLayoutNode {
     const m = measures[i]!
     const childFvg = m.source ?? childNodes[i]!
     const chParsed = parseStyle(childFvg.attrs.style)
+    const chBorderBox = isBorderBox(chParsed)
     const flexFactors = readFlexFactors(childFvg.attrs.style)
     const yn = Yoga.Node.createWithConfig(config)
     yn.setFlexGrow(flexFactors.grow)
@@ -3095,6 +3165,8 @@ function layoutFlex(node: LayerNode, ctx: LayoutContext): FlexLayoutNode {
     const padY = chromeY(m.node.padding, m.node.border)
     const explicitW = parsePx(chParsed.width)
     const explicitH = parsePx(chParsed.height)
+    const explicitOuterW = explicitW != null ? (chBorderBox ? Math.max(padX, explicitW) : explicitW + padX) : undefined
+    const explicitOuterH = explicitH != null ? (chBorderBox ? Math.max(padY, explicitH) : explicitH + padY) : undefined
     // 交叉轴没写尺寸时留给 stretch。写死内容高度的话，Yoga 不会再撑满容器。
     const stretchCross = (m.crossAlign ?? 'stretch').trim().toLowerCase() === 'stretch'
     if (columnText) {
@@ -3104,20 +3176,20 @@ function layoutFlex(node: LayerNode, ctx: LayoutContext): FlexLayoutNode {
         const laid = layoutTextBox(textSource, { ...childCtx, pathPrefix: textPath, issues: [] }, limit)
         return {
           width: widthMode === MeasureMode.Exactly ? width : laid.width,
-          height: explicitH != null ? explicitH + padY : laid.height,
+          height: explicitOuterH != null ? explicitOuterH : laid.height,
         }
       })
-      if (explicitW != null) yn.setWidth(explicitW + padX)
+      if (explicitOuterW != null) yn.setWidth(explicitOuterW)
       else if (!stretchCross && Number.isFinite(m.preferredCross)) yn.setWidth(m.preferredCross)
-      if (explicitH != null) yn.setHeight(explicitH + padY)
+      if (explicitOuterH != null) yn.setHeight(explicitOuterH)
     } else if (direction === 'row') {
       yn.setWidth(m.preferredMain)
-      if (explicitH != null) yn.setHeight(explicitH + padY)
+      if (explicitOuterH != null) yn.setHeight(explicitOuterH)
       else if (!stretchCross && Number.isFinite(m.preferredCross)) yn.setHeight(m.preferredCross)
       else if (stretchCross && Number.isFinite(m.minCross)) yn.setMinHeight(Math.max(0, m.minCross))
       yn.setMinWidth(m.minMain)
     } else {
-      if (explicitW != null) yn.setWidth(explicitW + padX)
+      if (explicitOuterW != null) yn.setWidth(explicitOuterW)
       else if (!stretchCross && Number.isFinite(m.preferredCross)) yn.setWidth(m.preferredCross)
       else if (stretchCross && Number.isFinite(m.minCross)) yn.setMinWidth(Math.max(0, m.minCross))
       yn.setHeight(m.preferredMain)

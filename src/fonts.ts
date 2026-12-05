@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GlobalFonts } from '@napi-rs/canvas'
 import { DEFAULT_FONT, REGISTERED_FONTS } from './font-catalog.js'
+import { loadFontCoverage } from './font-cmap.js'
 import { extractCollectionFace } from './ttc.js'
 import { extractZipEntry } from './zip-entry.js'
 
@@ -476,6 +477,32 @@ export async function initFontsForMeasure(options?: { fontsCacheDir?: string }):
   } catch {
     return false
   }
+}
+
+/** 字体链（请求字体 + 默认回退字体）是否包含该码位字形；无法确定时返回 null。 */
+export function fontCoversCodePoint(family: string, weight: number, codePoint: number): boolean | null {
+  const trimmed = family.trim()
+  let primaryPath: string | undefined
+  if (!trimmed || isDefaultFontName(trimmed)) {
+    primaryPath = fontFiles.get(DEFAULT_FONT_FAMILY)
+  } else {
+    const builtin = builtinFont(trimmed)
+    if (builtin) {
+      primaryPath = fontFiles.get(nearestFace(builtin, weight).registeredAs)
+    } else {
+      primaryPath = fontFiles.get(trimmed)
+    }
+  }
+  if (!primaryPath) return null
+  const primaryCov = loadFontCoverage(primaryPath)
+  if (!primaryCov) return null
+  if (primaryCov.has(codePoint)) return true
+
+  const defaultPath = fontFiles.get(DEFAULT_FONT_FAMILY)
+  if (!defaultPath || defaultPath === primaryPath) return false
+  const defaultCov = loadFontCoverage(defaultPath)
+  if (!defaultCov) return null
+  return defaultCov.has(codePoint)
 }
 
 export function packageDir(): string {

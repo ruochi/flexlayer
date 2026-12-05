@@ -264,4 +264,13 @@ describe('style', () => {
     expect(parseOverlay('nope 2')).toBeUndefined()
     expect(parseOverlay('none')).toBeUndefined()
   })
+
+  it('diagnoseStyle 校验 box-sizing 与 text-overflow', () => {
+    expect(diagnoseStyle('box-sizing', 'border-box')).toBeNull()
+    expect(diagnoseStyle('box-sizing', 'content-box')).toBeNull()
+    expect(diagnoseStyle('box-sizing', 'padding-box')).toBeTruthy()
+    expect(diagnoseStyle('text-overflow', 'ellipsis')).toBeNull()
+    expect(diagnoseStyle('text-overflow', 'clip')).toBeNull()
+    expect(diagnoseStyle('text-overflow', 'fade')).toBeTruthy()
+  })
 })

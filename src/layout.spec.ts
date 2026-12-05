@@ -778,4 +778,55 @@ describe('layoutSource', () => {
     )
     expect(doc.issues.some((i) => i.code === 'invalid-child')).toBe(true)
   })
+
+  it('未写 width 的横向 flex + justify-content:center 贴内容收缩，不拉成半屏宽', async () => {
+    const doc = await layoutSource(
+      `<layer width="600" height="120" safe="0"><layer x="10" y="10"><div style="display:flex; align-items:center; justify-content:center; padding:0 6px; background:#38bdf8"><p style="font-size:12px; white-space:nowrap">P1</p></div></layer></layer>`,
+      process.cwd(),
+    )
+    const pillLayer = doc.root.children[0] as { width: number; children: Array<{ width: number; padding: { left: number }; children: Array<{ x: number }> }> }
+    const pill = pillLayer.children[0]!
+    expect(pill.width).toBeLessThan(60)
+    expect(pillLayer.width).toBeLessThan(60)
+    expect(pill.padding.left).toBe(6)
+    expect(pill.children[0]!.x).toBeCloseTo(0, 1)
+  })
+
+  it('box-sizing:border-box 把 padding 和 border 算进 width/height', async () => {
+    const doc = await layoutSource(
+      `<layer width="400" height="240" safe="0">` +
+        `<div style="display:flex; box-sizing:border-box; width:200px; height:40px; padding:0 16px; border:2px solid #fff; justify-content:space-between">` +
+        `<p style="font-size:12px">左</p><p style="font-size:12px">右</p></div>` +
+        `<p style="box-sizing:border-box; width:120px; padding:4px 10px; border:1px solid #fff; font-size:12px">文本</p>` +
+        `<img src="missing.png" style="box-sizing:border-box; width:100px; height:60px; padding:5px; border:2px solid #fff" />` +
+      `</layer>`,
+      process.cwd(),
+    )
+    const flexNode = doc.root.children[0] as { width: number; height: number; children: Array<{ x: number; width: number }> }
+    const textNode = doc.root.children[1] as { width: number }
+    const imgNode = doc.root.children[2] as { width: number; height: number }
+    expect(flexNode.width).toBeCloseTo(200, 1)
+    expect(flexNode.height).toBeCloseTo(40, 1)
+    expect(flexNode.children[1]!.x + flexNode.children[1]!.width).toBeCloseTo(164, 1)
+    expect(textNode.width).toBeCloseTo(120, 1)
+    expect(imgNode.width).toBeCloseTo(100, 1)
+    expect(imgNode.height).toBeCloseTo(60, 1)
+    expect(doc.issues.some((i) => i.code === 'flex-overflow')).toBe(false)
+  })
+
+  it('默认字体缺字（如 en-dash）触发 missing-glyph 警告，常见汉字与连字符不误报', async () => {
+    const missDoc = await layoutSource(
+      `<layer width="300" height="80" safe="0"><p style="font-size:24px">SB1–SB2</p></layer>`,
+      process.cwd(),
+    )
+    const missIssue = missDoc.issues.find((i) => i.code === 'missing-glyph')
+    expect(missIssue?.level).toBe('warn')
+    expect(missIssue?.message).toContain('U+2013')
+
+    const okDoc = await layoutSource(
+      `<layer width="300" height="80" safe="0"><p style="font-size:24px">SB1-SB2 中文123</p></layer>`,
+      process.cwd(),
+    )
+    expect(okDoc.issues.some((i) => i.code === 'missing-glyph')).toBe(false)
+  })
 })
