@@ -232,9 +232,9 @@ export function paintInkStrokes(
       const a = Math.round(255 * cover)
       if (a > 0) alpha[i] = a
     }
-    // 填充的抗锯齿边要压在描边上。超采样后这条边不落在像素网格上，垫进大约 1 个屏幕像素，黑底才不会从缝里露出来。
-    if (turned && covers && band.side === 'out' && turned.sample > 1) {
-      tuckStrokeUnderInk(alpha, src, w, h, Math.max(1, Math.round(turned.sample)))
+    // 填充的抗锯齿边要压在描边上，任何倍率与角度都要向内垫进，才不会在半透明接缝处漏出底色。
+    if (covers && band.side === 'out' && band.inner <= 1e-3) {
+      tuckStrokeUnderInk(alpha, src, w, h, turned ? Math.max(1, Math.round(turned.sample)) : 1)
     }
     api.blitCoverage(ctx, x, y, alpha, w, h, band.color, box, screen)
   }
