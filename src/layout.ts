@@ -1370,7 +1370,12 @@ function sanitizeTextPaints(segments: TextSegment[], ctx: LayoutContext): TextSe
   })
 }
 
-function layoutTextBox(node: LayerNode, ctx: LayoutContext, contentWidthLimit?: number): TextLayoutNode {
+function layoutTextBox(
+  node: LayerNode,
+  ctx: LayoutContext,
+  contentWidthLimit?: number,
+  alignFillWidth?: number,
+): TextLayoutNode {
   warnNestedMasks(node, ctx)
   const style = parseStyle(node.attrs.style)
   const tag = node.tag.toLowerCase()
@@ -1470,13 +1475,23 @@ function layoutTextBox(node: LayerNode, ctx: LayoutContext, contentWidthLimit?: 
     })
   }
 
+  const textAlign = textAlignOf(style['text-align'], ctx.textAlign ?? 'left')
   let contentW = textLayout.contentWidth
   let contentH = textLayout.contentHeight
   if (fixedW != null) contentW = Math.max(contentW, fixedW)
+  else if (
+    !vertical &&
+    alignFillWidth != null &&
+    alignFillWidth > 0 &&
+    (textAlign === 'center' || textAlign === 'right')
+  ) {
+    let targetContentW = Math.max(0, alignFillWidth - boxPadX)
+    if (declaredMaxW != null) targetContentW = Math.min(targetContentW, declaredMaxW)
+    contentW = Math.max(contentW, targetContentW)
+  }
   if (fixedH != null) contentH = Math.max(contentH, fixedH)
 
   const outer = outerFromContent(contentW, contentH, appearance.padding, appearance.border)
-  const textAlign = textAlignOf(style['text-align'], ctx.textAlign ?? 'left')
   const innerW = contentW
   for (const line of textLayout.lines) {
     const shift = alignLineOffset(textAlign, innerW, line.width)
@@ -4284,7 +4299,7 @@ function layoutLayer(node: LayerNode, ctx: LayoutContext): LayerLayoutNode {
     else if (isLineTag(laidSource.tag)) laid = layoutLineNode(laidSource, subCtx, ctx.color)
     else if (isDisplayFlex(laidSource.attrs.style) && isTextBoxTag(laidSource.tag)) laid = layoutFlex(laidSource, subCtx)
     else if (isImageTag(laidSource.tag)) laid = layoutImage(laidSource, subCtx)
-    else if (isTextBoxTag(laidSource.tag)) laid = layoutTextBox(laidSource, subCtx, textMax)
+    else if (isTextBoxTag(laidSource.tag)) laid = layoutTextBox(laidSource, subCtx, textMax, fixedW)
     else if (laidSource.tag === 'canvas') laid = layoutCanvas(laidSource, subCtx)
     else if (isShapeTag(laidSource.tag)) laid = layoutShape(laidSource, subCtx, ctx.color)
     else if (isGroundTag(laidSource.tag)) laid = layoutGround(laidSource, subCtx)

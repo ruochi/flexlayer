@@ -163,6 +163,60 @@ describe('layoutSource', () => {
     expect(paragraph.textLayout.contentWidth).toBeLessThan(paragraph.width)
   })
 
+  it('写了 width 的 layer 里直系居中段落按父宽拉满并居中', async () => {
+    const doc = await layoutSource(
+      `<layer width="800" height="300" safe="0"><layer x="100" y="20" width="156" height="22"><p style="font-size:12px; text-align:center">PEOPLE, NOT RATES</p></layer></layer>`,
+      process.cwd(),
+    )
+    const box = doc.root.children[0] as { width: number; children: Array<{ width: number; textAlign: string; ink: { x: number; width: number } }> }
+    const paragraph = box.children[0]!
+    expect(box.width).toBe(156)
+    expect(paragraph.width).toBe(156)
+    expect(paragraph.textAlign).toBe('center')
+    expect(paragraph.ink.x + paragraph.ink.width / 2).toBeCloseTo(78, 0)
+  })
+
+  it('写了 width 的 layer 里直系右对齐段落按父宽拉满并计入 padding', async () => {
+    const doc = await layoutSource(
+      `<layer width="800" height="300" safe="0"><layer x="520" y="100" width="56"><p style="font-size:9.5px; text-align:right; padding-right:4px">+258,000</p></layer></layer>`,
+      process.cwd(),
+    )
+    const box = doc.root.children[0] as { children: Array<{ width: number; textAlign: string; ink: { x: number; width: number } }> }
+    const paragraph = box.children[0]!
+    expect(paragraph.width).toBe(56)
+    expect(paragraph.textAlign).toBe('right')
+    const inkRight = paragraph.ink.x + paragraph.ink.width
+    expect(inkRight).toBeLessThanOrEqual(52.5)
+    expect(inkRight).toBeGreaterThan(48)
+  })
+
+  it('写了 width 的 layer 里默认左对齐段落保持紧缩内容宽度', async () => {
+    const doc = await layoutSource(
+      `<layer width="800" height="300" safe="0"><layer x="100" y="20" width="200"><p style="font-size:12px">Study</p></layer></layer>`,
+      process.cwd(),
+    )
+    const box = doc.root.children[0] as { children: Array<{ width: number }> }
+    expect(box.children[0]!.width).toBeLessThan(200)
+  })
+
+  it('layer width="0" anchor="top-right" 下右对齐单行文字不被压成 0 宽', async () => {
+    const doc = await layoutSource(
+      `<layer width="800" height="300" safe="0"><layer x="500" y="20" width="0" anchor="top-right"><p style="font-size:12px; text-align:right; white-space:nowrap">PUBLISHED</p></layer></layer>`,
+      process.cwd(),
+    )
+    const box = doc.root.children[0] as { children: Array<{ width: number }> }
+    expect(box.children[0]!.width).toBeGreaterThan(20)
+  })
+
+  it('写了 width 的 layer 里子元素自带明确 width 时保持自身宽度', async () => {
+    const doc = await layoutSource(
+      `<layer width="800" height="300" safe="0"><layer x="100" y="20" width="200"><p style="width:80px; font-size:12px; text-align:right">47%</p></layer></layer>`,
+      process.cwd(),
+    )
+    const box = doc.root.children[0] as { children: Array<{ width: number }> }
+    expect(box.children[0]!.width).toBeCloseTo(80, 0)
+  })
+
   it('em 是斜体，u 带下划线', async () => {
     const doc = await layoutSource(
       `<layer width="400" height="200" safe="0"><p style="font-size:40px">甲<em>乙</em><u>丙</u></p></layer>`,
