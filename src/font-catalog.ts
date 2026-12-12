@@ -1,3 +1,5 @@
+import { EXTRA_REGISTERED_FONTS } from './font-catalog-extra.js'
+
 /**
  * 可直接使用的字体。`role` 不是 `default` 的，写 `font-family` 就会下载并注册。
  * 地址必须是字体文件。`fonts.googleapis.com/css2` 返回的是样式表，不能写进 `<font src>`。
@@ -485,6 +487,7 @@ export const REGISTERED_FONTS: CatalogFont[] = [
     aliases: ['刘建毛草', 'liu jian mao cao', 'liujianmaocao'],
     faces: [woff('liu-jian-mao-cao', V, 'liu-jian-mao-cao-chinese-simplified-400-normal.woff', 400, 'MaoCao')],
   },
+  ...EXTRA_REGISTERED_FONTS,
   {
     family: ICON_FONT_FAMILY,
     title: 'Material Symbols',

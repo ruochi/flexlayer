@@ -183,3 +183,154 @@ These are attribute values, not tags.
 | `blend` | `source-over`, `multiply`, `screen`, `overlay`, `soft-light`, `lighten`, `darken` |
 
 `grade` and `grade-mask` are written only on `layer`.
+
+## Extended Bilingual Fonts (Font Recognition Catalog)
+
+| Name | Title | Script | Weights | Category |
+| --- | --- | --- | --- | --- |
+| `ArmoredMincho` | 装甲明朝体 | cjk | 700 | 宋体 / 明朝 |
+| `BaiWuChangKeKe` | 白无常可可体 | cjk | 400, 700 | 书法 / 手写 |
+| `BoutiqueBitmap9x9` | 精品点阵体 9×9 | cjk | 400 | 创意展示黑 |
+| `ChengRongGuangKai` | 程荣光刻楷 | cjk | 400 | 楷体 |
+| `Cubic11` | 俐方体 11 号 (像素) | cjk | 400 | 创意展示黑 |
+| `FeiHuaSongTi` | 飞花宋体 | cjk | 400 | 宋体 / 明朝 |
+| `HuiwenMincho` | 汇文明朝体 | cjk | 400 | 宋体 / 明朝 |
+| `JiYingWenSong` | 极影毁片文宋 | cjk | 400 | 宋体 / 明朝 |
+| `JiangxiZhuokai` | 江西拙楷 | cjk | 400 | 楷体 |
+| `JingNanJunJun` | 荆南俊俊体 | cjk | 500 | 圆黑体 |
+| `KangxiDict` | 康熙字典美化体 | cjk | 400 | 宋体 / 明朝 |
+| `LXGWMarkerGothic` | 霞鹜漫黑 | cjk | 500 | 创意展示黑 |
+| `LXGWNeoZhiSong` | 霞鹜新致宋 | cjk | 400 | 宋体 / 明朝 |
+| `LXGWWenKai` | 霞鹜文楷 | cjk | 300, 400, 500 | 楷体 |
+| `MaokenZhuyuanTi` | 猫啃珠圆体 | cjk | 500 | 圆黑体 |
+| `MapleMonoCN` | Maple Mono 中文等宽 | cjk | 400, 700 | 现代黑体 |
+| `PangMenZhengDaoXiXian` | 庞门正道细线体 | cjk | 300 | 现代黑体 |
+| `PingFangGongZi` | 平方公子体 | cjk | 400 | 书法 / 手写 |
+| `PingFangMengMengDa` | 平方萌萌哒 | cjk | 500 | 圆黑体 |
+| `QingKeHuangYou` | 站酷庆科黄油体 | cjk | 400 | 创意展示黑 |
+| `ShangtuDongguan` | 上图东观体 | cjk | 300, 400, 700 | 现代黑体 |
+| `SheTuMoDengXiaoFang` | 摄图摩登小方体 | cjk | 700 | 创意展示黑 |
+| `SlideYouran` | 演示悠然小楷 | cjk | 400 | 楷体 |
+| `SmileySans` | 得意黑 | cjk | 500 | 创意展示黑 |
+| `Tiejili` | 铁蒺藜体 | cjk | 600 | 创意展示黑 |
+| `XiHuanTi` | 字制区喜脉喜欢体 | cjk | 500 | 圆黑体 |
+| `XiaoShiTou` | 也字工厂小石头 | cjk | 400 | 书法 / 手写 |
+| `Xiaolai` | 小赖体 | cjk | 400 | 书法 / 手写 |
+| `YiShanBeiZhuan` | 峄山碑篆体 | cjk | 400 | 书法 / 手写 |
+| `YouSheBiaoTiHei` | 优设标题黑 | cjk | 700 | 创意展示黑 |
+| `ZhiMangXing` | 钟齐志莽行书 | cjk | 400 | 书法 / 手写 |
+| `ZhuqueFangsong` | 朱雀仿宋 | cjk | 400 | 仿宋体 |
+| `ZoomlaMengYa` | 逐浪萌芽字 | cjk | 500 | 圆黑体 |
+| `Abel` | Abel | latin | 400 | 窄体无衬线 (Condensed) |
+| `Alegreya` | Alegreya | latin | 400, 700 | 经典衬线 (Serif) |
+| `AmaticSC` | Amatic SC | latin | 400, 700 | 手写 / 花体 (Script) |
+| `AnonymousPro` | Anonymous Pro | latin | 400, 700 | 等宽体 (Monospace) |
+| `Antonio` | Antonio | latin | 400, 700 | 窄体无衬线 (Condensed) |
+| `Archivo` | Archivo | latin | 400, 700, 900 | 无衬线 (Grotesque) |
+| `ArchivoNarrow` | Archivo Narrow | latin | 400, 700 | 窄体无衬线 (Condensed) |
+| `Arvo` | Arvo | latin | 400, 700 | 粗衬线 (Slab Serif) |
+| `Audiowide` | Audiowide | latin | 400 | 艺术展示字 (Display) |
+| `AzeretMono` | Azeret Mono | latin | 400, 700 | 等宽体 (Monospace) |
+| `Baloo2` | Baloo 2 | latin | 400, 700, 800 | 圆体无衬线 (Rounded) |
+| `Bangers` | Bangers | latin | 400 | 艺术展示字 (Display) |
+| `Barlow` | Barlow | latin | 400, 600, 700, 800 | 无衬线 (Grotesque) |
+| `BarlowCondensed` | Barlow Condensed | latin | 400, 700 | 窄体无衬线 (Condensed) |
+| `Bevan` | Bevan | latin | 400 | 粗衬线 (Slab Serif) |
+| `BigShouldersDisplay` | Big Shoulders Display | latin | 400, 700, 900 | 窄体无衬线 (Condensed) |
+| `Bitter` | Bitter | latin | 400, 700 | 经典衬线 (Serif) |
+| `BodoniModa` | Bodoni Moda | latin | 400, 700, 900 | 现代时尚衬线 (Didone) |
+| `Boogaloo` | Boogaloo | latin | 400 | 圆体无衬线 (Rounded) |
+| `BreeSerif` | Bree Serif | latin | 400 | 粗衬线 (Slab Serif) |
+| `BubblegumSans` | Bubblegum Sans | latin | 400 | 圆体无衬线 (Rounded) |
+| `Bungee` | Bungee | latin | 400 | 艺术展示字 (Display) |
+| `Cardo` | Cardo | latin | 400, 700 | 经典衬线 (Serif) |
+| `Caveat` | Caveat | latin | 400, 700 | 手写 / 花体 (Script) |
+| `CinzelDecorative` | Cinzel Decorative | latin | 400, 700 | 现代时尚衬线 (Didone) |
+| `Comfortaa` | Comfortaa | latin | 400, 700 | 圆体无衬线 (Rounded) |
+| `Cookie` | Cookie | latin | 400 | 手写 / 花体 (Script) |
+| `CourierPrime` | Courier Prime | latin | 400, 700 | 等宽体 (Monospace) |
+| `Creepster` | Creepster | latin | 400 | 艺术展示字 (Display) |
+| `CreteRound` | Crete Round | latin | 400 | 粗衬线 (Slab Serif) |
+| `CrimsonPro` | Crimson Pro | latin | 400, 700 | 经典衬线 (Serif) |
+| `DMSans` | DM Sans | latin | 400, 700 | 无衬线 (Grotesque) |
+| `DMSerifDisplay` | DM Serif Display | latin | 400 | 现代时尚衬线 (Didone) |
+| `DancingScript` | Dancing Script | latin | 400, 700 | 手写 / 花体 (Script) |
+| `Dosis` | Dosis | latin | 400, 700 | 圆体无衬线 (Rounded) |
+| `Enriqueta` | Enriqueta | latin | 400, 700 | 粗衬线 (Slab Serif) |
+| `Figtree` | Figtree | latin | 400, 700 | 几何无衬线 (Geometric) |
+| `FiraCode` | Fira Code | latin | 400, 700 | 等宽体 (Monospace) |
+| `FiraSans` | Fira Sans | latin | 300, 400, 700 | 无衬线 (Grotesque) |
+| `Fredoka` | Fredoka | latin | 400, 600, 700 | 圆体无衬线 (Rounded) |
+| `GloriaHallelujah` | Gloria Hallelujah | latin | 400 | 手写 / 花体 (Script) |
+| `Gruppo` | Gruppo | latin | 400 | 艺术展示字 (Display) |
+| `IBMPlexMono` | IBM Plex Mono | latin | 400, 700 | 等宽体 (Monospace) |
+| `Inconsolata` | Inconsolata | latin | 400, 700 | 等宽体 (Monospace) |
+| `Italiana` | Italiana | latin | 400 | 现代时尚衬线 (Didone) |
+| `JosefinSans` | Josefin Sans | latin | 300, 400, 700 | 几何无衬线 (Geometric) |
+| `JosefinSlab` | Josefin Slab | latin | 400, 700 | 粗衬线 (Slab Serif) |
+| `Jost` | Jost | latin | 400, 700 | 几何无衬线 (Geometric) |
+| `Kalam` | Kalam | latin | 400, 700 | 手写 / 花体 (Script) |
+| `Karla` | Karla | latin | 400, 700 | 无衬线 (Grotesque) |
+| `Lato` | Lato | latin | 300, 400, 700, 900 | 无衬线 (Grotesque) |
+| `LeagueGothic` | League Gothic | latin | 400 | 窄体无衬线 (Condensed) |
+| `LeagueSpartan` | League Spartan | latin | 400, 700, 900 | 几何无衬线 (Geometric) |
+| `LibreCaslonText` | Libre Caslon Text | latin | 400, 700 | 经典衬线 (Serif) |
+| `LilitaOne` | Lilita One | latin | 400 | 圆体无衬线 (Rounded) |
+| `Lora` | Lora | latin | 400, 700 | 经典衬线 (Serif) |
+| `MPLUSRounded1c` | M PLUS Rounded 1c | latin | 400, 700 | 圆体无衬线 (Rounded) |
+| `Marcellus` | Marcellus | latin | 400 | 现代时尚衬线 (Didone) |
+| `Merriweather` | Merriweather | latin | 400, 700, 900 | 经典衬线 (Serif) |
+| `Montserrat` | Montserrat | latin | 300, 400, 700, 900 | 几何无衬线 (Geometric) |
+| `Mulish` | Mulish | latin | 400, 700 | 圆体无衬线 (Rounded) |
+| `Nunito` | Nunito | latin | 400, 700, 900 | 圆体无衬线 (Rounded) |
+| `OldStandardTT` | Old Standard TT | latin | 400, 700 | 经典衬线 (Serif) |
+| `Orbitron` | Orbitron | latin | 400, 700, 900 | 艺术展示字 (Display) |
+| `Outfit` | Outfit | latin | 300, 400, 700 | 几何无衬线 (Geometric) |
+| `PTMono` | PT Mono | latin | 400 | 等宽体 (Monospace) |
+| `PTSansNarrow` | PT Sans Narrow | latin | 400, 700 | 窄体无衬线 (Condensed) |
+| `Parisienne` | Parisienne | latin | 400 | 手写 / 花体 (Script) |
+| `PathwayGothicOne` | Pathway Gothic One | latin | 400 | 窄体无衬线 (Condensed) |
+| `PatuaOne` | Patua One | latin | 400 | 粗衬线 (Slab Serif) |
+| `PermanentMarker` | Permanent Marker | latin | 400 | 手写 / 花体 (Script) |
+| `PlusJakartaSans` | Plus Jakarta Sans | latin | 400, 700, 800 | 无衬线 (Grotesque) |
+| `PoiretOne` | Poiret One | latin | 400 | 艺术展示字 (Display) |
+| `Poppins` | Poppins | latin | 300, 400, 600, 700, 800 | 几何无衬线 (Geometric) |
+| `Prata` | Prata | latin | 400 | 现代时尚衬线 (Didone) |
+| `PressStart2P` | Press Start 2P | latin | 400 | 艺术展示字 (Display) |
+| `PublicSans` | Public Sans | latin | 400, 700 | 无衬线 (Grotesque) |
+| `Quicksand` | Quicksand | latin | 400, 700 | 圆体无衬线 (Rounded) |
+| `Raleway` | Raleway | latin | 300, 400, 700, 900 | 几何无衬线 (Geometric) |
+| `RedHatDisplay` | Red Hat Display | latin | 400, 700, 900 | 几何无衬线 (Geometric) |
+| `Righteous` | Righteous | latin | 400 | 艺术展示字 (Display) |
+| `Roboto` | Roboto | latin | 300, 400, 700 | 无衬线 (Grotesque) |
+| `RobotoMono` | Roboto Mono | latin | 400, 700 | 等宽体 (Monospace) |
+| `RobotoSlab` | Roboto Slab | latin | 300, 400, 700, 900 | 粗衬线 (Slab Serif) |
+| `Rokkitt` | Rokkitt | latin | 400, 700 | 粗衬线 (Slab Serif) |
+| `RozhaOne` | Rozha One | latin | 400 | 现代时尚衬线 (Didone) |
+| `Rubik` | Rubik | latin | 400, 700, 900 | 无衬线 (Grotesque) |
+| `Rufina` | Rufina | latin | 400, 700 | 现代时尚衬线 (Didone) |
+| `Sacramento` | Sacramento | latin | 400 | 手写 / 花体 (Script) |
+| `SairaCondensed` | Saira Condensed | latin | 400, 700 | 窄体无衬线 (Condensed) |
+| `Satisfy` | Satisfy | latin | 400 | 手写 / 花体 (Script) |
+| `Sen` | Sen | latin | 400, 700 | 几何无衬线 (Geometric) |
+| `ShadowsIntoLight` | ShadowsIntoLight | latin | 400 | 手写 / 花体 (Script) |
+| `ShareTechMono` | Share Tech Mono | latin | 400 | 等宽体 (Monospace) |
+| `Silkscreen` | Silkscreen | latin | 400, 700 | 艺术展示字 (Display) |
+| `SixCaps` | Six Caps | latin | 400 | 窄体无衬线 (Condensed) |
+| `Sniglet` | Sniglet | latin | 400, 800 | 圆体无衬线 (Rounded) |
+| `Sora` | Sora | latin | 400, 700 | 几何无衬线 (Geometric) |
+| `SourceCodePro` | Source Code Pro | latin | 400, 700 | 等宽体 (Monospace) |
+| `SourceSerif4` | Source Serif 4 | latin | 400, 700 | 经典衬线 (Serif) |
+| `SquadaOne` | Squada One | latin | 400 | 窄体无衬线 (Condensed) |
+| `StardosStencil` | Stardos Stencil | latin | 400, 700 | 艺术展示字 (Display) |
+| `Teko` | Teko | latin | 400, 700 | 窄体无衬线 (Condensed) |
+| `Ultra` | Ultra | latin | 400 | 粗衬线 (Slab Serif) |
+| `UnifrakturMaguntia` | UnifrakturMaguntia | latin | 400 | 艺术展示字 (Display) |
+| `Urbanist` | Urbanist | latin | 400, 700 | 几何无衬线 (Geometric) |
+| `Vidaloka` | Vidaloka | latin | 400 | 现代时尚衬线 (Didone) |
+| `Vollkorn` | Vollkorn | latin | 400, 700 | 经典衬线 (Serif) |
+| `WorkSans` | Work Sans | latin | 300, 400, 700 | 无衬线 (Grotesque) |
+| `YanoneKaffeesatz` | Yanone Kaffeesatz | latin | 400, 700 | 窄体无衬线 (Condensed) |
+| `Yellowtail` | Yellowtail | latin | 400 | 手写 / 花体 (Script) |
+| `YesevaOne` | Yeseva One | latin | 400 | 现代时尚衬线 (Didone) |
+| `ZillaSlab` | Zilla Slab | latin | 400, 700 | 粗衬线 (Slab Serif) |

@@ -78,6 +78,9 @@ describe('可用资源', () => {
       'ChillKai',
       'ChillHuoFangSong',
       'ChillRoundF',
+      'XiHuanTi',
+      'SlideYouran',
+      'ZhiMangXing',
       'Playfair',
       'Fraunces',
       'Instrument',
@@ -118,7 +121,7 @@ describe('可用资源', () => {
     expect(resources.font('圆体')?.family).toBe('ChillRoundF')
     expect(resources.font('思源宋体')).toBeUndefined()
     expect(resources.font('思源黑体')).toBeUndefined()
-    expect(resources.font('霞鹜文楷')).toBeUndefined()
+    expect(resources.font('霞鹜文楷')?.family).toBe('LXGWWenKai')
     expect(resources.recommendedFont('霞鹜文楷')).toBeUndefined()
     for (const group of RECOMMENDED_FONTS) {
       expect(doc).toContain(group.name)
