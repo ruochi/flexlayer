@@ -36,7 +36,7 @@ jobs:
           # image and keeps the matrix runnable everywhere.
           - os: macos-latest
             addon: flexlayer-render.darwin-arm64.node
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             addon: flexlayer-render.linux-x64-gnu.node
           - os: windows-latest
             addon: flexlayer-render.win32-x64-msvc.node
@@ -126,7 +126,7 @@ jobs:
   # pushed.
   publish:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
         with:

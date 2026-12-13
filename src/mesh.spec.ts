@@ -970,9 +970,18 @@ describe('网格绘制', () => {
     expect(boxes[1]).toMatchObject({ box: { x: 120, y: 30, width: 80, height: 40 } })
     const messages = report.issues.filter((issue) => issue.code === 'invalid-attr').map((issue) => issue.message)
     expect(messages.some((message) => message.includes('已从 40 收到 10'))).toBe(true)
+    const clamped = report.issues.find((issue) => issue.code === 'invalid-attr' && issue.message.includes('已从 40 收到 10'))
+    expect(clamped?.hint).toContain('round="z"')
     expect(messages.some((message) => message.includes('没有正的 rx'))).toBe(true)
     expect(messages.some((message) => message.includes('不认识「nope」'))).toBe(true)
     expect(messages.some((message) => message.includes('没有选中棱'))).toBe(true)
+
+    const slab = await checkLayer(`
+      <layer width="240" height="160" camera="400">
+        <rect x="20" y="30" width="120" height="80" depth="20" rx="18" round="z" />
+      </layer>
+    `)
+    expect(slab.issues.filter((issue) => issue.code === 'invalid-attr')).toEqual([])
   })
 
   it('cylinder 的 rx 只圆口缘，不改变布局', async () => {

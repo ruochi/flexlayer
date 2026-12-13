@@ -195,9 +195,10 @@ export function readBoxFillet(
   }
   const limit = maxBoxRadius(width, height, depth, selected)
   if (rx > limit + 1e-6) {
+    const thinSlab = !tokens && depth < Math.min(width, height) && limit + 1e-6 < Math.min(width, height) / 2
     issues.push({
       message: `box 的 rx 放不下，已从 ${formatPx(rx)} 收到 ${formatPx(limit)}`,
-      hint: '半径不能大于相邻棱能让开的距离',
+      hint: thinSlab ? '半径不能大于相邻棱能让开的距离；薄板只圆四角可加 round="z"' : '半径不能大于相邻棱能让开的距离',
     })
     return { rx: limit, edges, issues }
   }
