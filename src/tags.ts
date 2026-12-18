@@ -40,6 +40,8 @@ const KNOWN_TAGS = new Set([
   'model',
   'ground',
   'light',
+  'cad-callout',
+  'cad-dimension',
   'math',
   'mrow',
   'mi',

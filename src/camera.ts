@@ -680,6 +680,7 @@ export function cameraItems(layer: LayerLayoutNode): CameraItem[] {
     items.push({ ...item, index: index++, behind: behindCamera(item.depth, perspective), depth: item.depth })
   }
   const pullMeshes = (node: LayoutNode, toParent: number[], opacity: number) => {
+    if (node.hud) return
     const toLocal = mulMat4(toParent, poseMatrix(node))
     const toLayer = view ? mulMat4(view, toLocal) : toLocal
     if (node.kind === 'mesh') {
@@ -700,6 +701,7 @@ export function cameraItems(layer: LayerLayoutNode): CameraItem[] {
     }
   }
   const visit = (node: LayoutNode, toParent: number[], descended: boolean, opacity: number) => {
+    if (node.hud) return
     const toLocal = mulMat4(toParent, poseMatrix(node))
     const toLayer = view ? mulMat4(view, toLocal) : toLocal
     if (node.kind === 'mesh') {

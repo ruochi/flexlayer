@@ -848,6 +848,10 @@ function walk(
       const vy = camera.height / 2 + (camera.vanishY ?? 0)
       const perspective = camera.perspective!
       for (const ch of node.children) {
+        if (ch.hud) {
+          walk(ch, contentMatrix, opacity, absX + inset, absY + insetY, childClip, elements, effects, childPlane, false, undefined, inkSlack, maskIssues, sideCuts)
+          continue
+        }
         const toLayer = mul4(toContent, poseMatrix(ch))
         const descend = splitsForCamera(ch, !opensOwn && cameraCtx != null)
         const posed = !opensOwn || !!node.cameraMoved || has3dPose(ch) || descend
@@ -893,6 +897,10 @@ function walk(
         )
       }
     } else for (const ch of node.children) {
+      if (ch.hud) {
+        walk(ch, contentMatrix, opacity, absX + inset, absY + insetY, childClip, elements, effects, childPlane, false, undefined, inkSlack, maskIssues, sideCuts)
+        continue
+      }
       if (opens && has3dPose(ch)) {
         walk(
           ch,

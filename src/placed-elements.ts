@@ -2,11 +2,12 @@ import { absoluteNodeMatrix, apply, applyToBox, aroundPivot, IDENTITY, multiply,
 import { flexContentInset } from './style.js'
 import type { LayerBox } from './canvas.js'
 import { maskStats, type MaskStats } from './mask-stats.js'
+import { projectCameraAnchors, type ProjectedAnchor } from './cad-annotations.js'
 import { ownsMeshScene } from './mesh.js'
 import { placeMeshFrame, projectMeshFrames, type MeshEdgeKind, type MeshPoint, type MeshProjectedEdge } from './mesh-frame.js'
 import type { Box, LayoutNode } from './types.js'
 
-export type { MeshEdgeKind, MeshPoint, MeshProjectedEdge }
+export type { MeshEdgeKind, MeshPoint, MeshProjectedEdge, ProjectedAnchor }
 
 /**
  * 带 `<mask>` 的 layer 才有。`area`、`pieces`、`softEdge` 按这一层自己的像素量。
@@ -45,6 +46,8 @@ export type PlacedElement = {
   edges?: MeshProjectedEdge[]
   /** 看得见的轮廓，SVG 路径。球是解析出来的圆。 */
   d?: string
+  /** 三维实体命名锚点在当前镜头坐标系下的精确二维投影与遮挡状态（含 Ceros 导出特征点与包围盒基准点）。 */
+  anchors?: Record<string, ProjectedAnchor>
 }
 
 /** 只计入缩放。旋转留在节点上，和文字坐标同一套，避免把水平基线折成斜线。 */
@@ -94,6 +97,7 @@ function pushElement(
   space: Matrix,
   found: PlacedElement[],
   frames: Map<string, ReturnType<typeof placeMeshFrame>>,
+  anchorSets: Map<string, Record<string, ProjectedAnchor>>,
 ) {
   const entry: PlacedElement = {
     path: node.path.replace(/^layer\//, ''),
@@ -108,6 +112,8 @@ function pushElement(
   if (frame?.points) entry.points = frame.points
   if (frame?.edges) entry.edges = frame.edges
   if (frame?.d) entry.d = frame.d
+  const anchors = anchorSets.get(node.path)
+  if (anchors && Object.keys(anchors).length > 0) entry.anchors = anchors
   found.push(entry)
 }
 
@@ -132,8 +138,9 @@ function visit(
   isRoot: boolean,
   found: PlacedElement[],
   frames: Map<string, ReturnType<typeof placeMeshFrame>>,
+  anchorSets: Map<string, Record<string, ProjectedAnchor>>,
 ) {
-  if (!isRoot) pushElement(node, space, found, frames)
+  if (!isRoot) pushElement(node, space, found, frames, anchorSets)
   if (node.kind === 'layer' || node.kind === 'flex') {
     const next = childSpace(node, space, isRoot)
     if (node.kind === 'layer' && ownsMeshScene(node)) {
@@ -146,13 +153,26 @@ function visit(
           }),
         )
       }
+      for (const [path, projSet] of projectCameraAnchors(node)) {
+        const mapped: Record<string, ProjectedAnchor> = {}
+        for (const [key, a] of Object.entries(projSet.anchors)) {
+          const [px, py] = apply(next, a.x, a.y)
+          let pointB = a.pointB
+          if (pointB) {
+            const [bx, by] = apply(next, pointB.x, pointB.y)
+            pointB = { ...pointB, x: bx, y: by }
+          }
+          mapped[key] = { ...a, x: px, y: py, ...(pointB ? { pointB } : {}) }
+        }
+        anchorSets.set(path, mapped)
+      }
     }
-    for (const child of node.children) visit(child, next, false, found, frames)
+    for (const child of node.children) visit(child, next, false, found, frames, anchorSets)
     return
   }
   if (node.kind === 'group') {
     const next = multiply(multiply(space, nodePose(node, node.x, node.y)), node.svg)
-    for (const child of node.children) visit(child, next, false, found, frames)
+    for (const child of node.children) visit(child, next, false, found, frames, anchorSets)
   }
 }
 
@@ -162,6 +182,6 @@ function visit(
  */
 export function placedElements(root: LayoutNode): PlacedElement[] {
   const found: PlacedElement[] = []
-  visit(root, nodePose(root, 0, 0), true, found, new Map())
+  visit(root, nodePose(root, 0, 0), true, found, new Map(), new Map())
   return found
 }

@@ -239,6 +239,8 @@ function hashKind(node: LayoutNode): string | null {
       shadowOpacity: node.shadowOpacity,
       shadowColor: node.shadowColor,
       receiveShadow: node.receiveShadow !== false,
+      grid: node.grid ?? null,
+      axes: node.axes === true,
     })
   }
   if (node.kind === 'mesh') {
@@ -249,6 +251,9 @@ function hashKind(node: LayoutNode): string | null {
       stamp,
       fill: node.fill,
       material: node.material ?? null,
+      surface: node.surface ?? null,
+      nurbs: node.nurbs ?? null,
+      clipPlane: node.clipPlane ?? null,
       stroke: node.stroke,
       strokeWidths: node.strokeWidths,
       halo: node.halo,
@@ -267,9 +272,12 @@ function hashKind(node: LayoutNode): string | null {
  */
 export function meshSceneCacheKey(scene: MeshCacheScene): string | null {
   const parts: string[] = [
-    'mesh-scene-v6',
+    'mesh-scene-v7',
     scene.layer.shadows === 'none' ? 'shadows none' : 'shadows',
     scene.layer.shading ?? 'studio',
+    stable(scene.layer.surface ?? null) ?? '',
+    stable(scene.layer.nurbs ?? null) ?? '',
+    stable(scene.layer.clipPlane ?? null) ?? '',
     scene.layer.lightSpace ?? 'world',
     scene.layer.environment ?? 'studio',
     scene.layer.tonemap ?? 'neutral',
@@ -300,6 +308,9 @@ export function meshSceneCacheKey(scene: MeshCacheScene): string | null {
       instOpacity: instance.opacity ?? 1,
       fill: node.fill,
       material: node.material ?? null,
+      surface: node.surface ?? null,
+      nurbs: node.nurbs ?? null,
+      clipPlane: node.clipPlane ?? null,
       stroke: node.stroke,
       strokeWidths: node.strokeWidths,
       halo: node.halo,
@@ -321,6 +332,8 @@ export function meshSceneCacheKey(scene: MeshCacheScene): string | null {
       shadowColor: instance.node.shadowColor,
       opacity: instance.node.opacity,
       receiveShadow: instance.node.receiveShadow !== false,
+      grid: instance.node.grid ?? null,
+      axes: instance.node.axes === true,
       instOpacity: instance.opacity ?? 1,
       toLayer: instance.toLayer,
     })

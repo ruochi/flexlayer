@@ -492,6 +492,59 @@ export type LayoutNodeBase = {
   castShadow?: false
   /** 主光被挡住时不变暗。不写时接影子。 */
   receiveShadow?: false
+  /** 落在镜头 layer 内部，但不进三维平面光栅，而是作为同坐标系二维矢量标注直接叠在三维画面之上。 */
+  hud?: boolean
+}
+
+export type CadSurfaceKind = 'zebra' | 'curvature' | 'gaussian' | 'overhang' | 'blueprint' | 'xray'
+
+export type CadSurfaceSpec = {
+  kind: CadSurfaceKind
+  /** 斑马纹条纹周期数，缺省 12。 */
+  stripes: number
+  /** 斑马纹反射扫描方向，缺省 'y'（水平条纹）。 */
+  axis: 'x' | 'y' | 'z' | 'diag'
+  /** 为真时把零件自身金属本色混入斑马纹（`zebra-metal`）。 */
+  metalMix: boolean
+  /** 悬垂角报警阈值（度），缺省 45。 */
+  thresholdDeg: number
+}
+
+export type NurbsOverlaySpec = {
+  /** 是否开启 Ceros 精确 B-Rep 线框接管（设为 false 即 `nurbs="none"` 时回退三角网折棱）。 */
+  enabled: boolean
+  /** G1/G2 相切过渡缝线（圆角、放样、扫掠拼接线）。 */
+  seams: boolean
+  /** 修剪后 NURBS 曲面 (u, v) 等参流线。 */
+  uv: boolean
+  /** NURBS 控制多边形笼网与有理权重控制点（w≠1 菱形标记）。 */
+  cage: boolean
+  /** 孔与回转体三维轴心点划线。 */
+  centerlines: boolean
+  /** 自由三维 NURBS 构造曲线。 */
+  curves: boolean
+  /** 裸边（NAKED）与干涉/缝隙（COLLIDE/GAP）缺陷高亮。 */
+  lint: boolean
+  /** 等参线与构造曲线的生长进度 0..1，缺省 1。 */
+  grow: number
+}
+
+export type ClipPlaneSpec = {
+  nx: number
+  ny: number
+  nz: number
+  /** 偏移量。`unit === 'norm'` 时按模型包围盒归一化半跨度 [-1..1]（0 为几何中心）；`'px'` 为局部像素。 */
+  offset: number
+  unit: 'norm' | 'px'
+  /** 是否在剖切封口面上绘制 45° 机械剖面斜线。缺省 true。 */
+  hatch: boolean
+}
+
+export type GroundGridSpec = {
+  minor: number
+  majorEvery: number
+  extent: number
+  color: string
 }
 
 export type LayerLayoutNode = LayoutNodeBase & {
@@ -512,6 +565,12 @@ export type LayerLayoutNode = LayoutNodeBase & {
   shadows?: 'none'
   /** 这一台镜头的画法。不写是影棚，连续明暗，和现在的图一样。 */
   shading?: 'toon' | 'technical' | 'manga'
+  /** CAD / NURBS 曲面检测着色器（斑马纹、解析曲率热力图、3D 打印悬垂角、蓝图白底、X 光半透明）。 */
+  surface?: CadSurfaceSpec
+  /** Ceros NURBS 工程拓扑叠加层开关与曲线生长进度。 */
+  nurbs?: NurbsOverlaySpec
+  /** 三维动态剖切平面与 45° 机械剖面线。 */
+  clipPlane?: ClipPlaneSpec
   /** 作者灯。不写时用影棚主光和补光。 */
   lights?: LightSpec[]
   /** 环境。不写是 studio。none 关掉环境。其余是 hdr 资源名。 */
@@ -705,6 +764,10 @@ export type GroundLayoutNode = LayoutNodeBase & {
   shadowBlur: number
   shadowOpacity: number
   shadowColor: string
+  /** 透视工程基准网格（主副刻度线 + 距离衰减）。 */
+  grid?: GroundGridSpec
+  /** 是否在地面原点绘制三维 RGB X/Y/Z 基准坐标轴。 */
+  axes?: boolean
 }
 
 export type MeshLayoutNode = LayoutNodeBase & {
@@ -712,6 +775,12 @@ export type MeshLayoutNode = LayoutNodeBase & {
   mesh: MeshSpec
   fill: string
   material?: MeshMaterial
+  /** 单零件级 CAD / NURBS 曲面检测着色器（优先级高于镜头层上的 surface）。 */
+  surface?: CadSurfaceSpec
+  /** 单零件级 NURBS 工程叠加层。 */
+  nurbs?: NurbsOverlaySpec
+  /** 单零件级三维动态剖切平面。 */
+  clipPlane?: ClipPlaneSpec
   /** 可见折棱和轮廓。`none` 不描。 */
   stroke: string
   /** 屏幕像素，依次是轮廓、折棱、隐藏线。只写一个数时三档相同。 */

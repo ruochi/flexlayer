@@ -264,11 +264,26 @@ export function legacyCenterIssues(node: LayerNode, path: string): Issue[] {
 const KNOWN_ATTRS = new Set<string>([...ATTR_ORDER, ...ATTRS.map((attr) => attr.name), 'style'])
 
 /** 这些属性只在对应标签上合法，不进总表，也不要被当成别的属性的笔误。 */
+const CAD_MESH_LOCAL_ATTRS = ['surface', 'nurbs', 'nurbs-grow', 'clip-plane'] as const
 const TAG_LOCAL_ATTRS: Record<string, readonly string[]> = {
   preview: ['of', 'show'],
   mask: ['feather', 'invert'],
   img: ['channel', 'pick'],
   image: ['channel', 'pick'],
+  layer: [...CAD_MESH_LOCAL_ATTRS, 'hud'],
+  model: CAD_MESH_LOCAL_ATTRS,
+  sphere: CAD_MESH_LOCAL_ATTRS,
+  cylinder: CAD_MESH_LOCAL_ATTRS,
+  torus: CAD_MESH_LOCAL_ATTRS,
+  tube: CAD_MESH_LOCAL_ATTRS,
+  rect: CAD_MESH_LOCAL_ATTRS,
+  circle: CAD_MESH_LOCAL_ATTRS,
+  ellipse: CAD_MESH_LOCAL_ATTRS,
+  polygon: CAD_MESH_LOCAL_ATTRS,
+  path: CAD_MESH_LOCAL_ATTRS,
+  ground: ['grid', 'axes'],
+  'cad-callout': ['target', 'at', 'label', 'sub', 'side', 'dx', 'dy', 'color', 'accent', 'bg', 'border-color', 'font-size', 'dot-radius', 'hud'],
+  'cad-dimension': ['target', 'from', 'to', 'label', 'unit', 'decimals', 'offset', 'dx', 'dy', 'color', 'bg', 'font-size', 'hud'],
 }
 
 const GROUND_ONLY_ATTRS = ['shadow-blur', 'shadow-opacity', 'shadow-color'] as const
@@ -331,9 +346,10 @@ function attrCandidates(node: LayerNode): Iterable<string> {
 
 /** 和这个标签上可能出现的属性编辑距离不超过 2 时，返回最近的名字。并列超过 3 个就不当成拼写。 */
 export function suggestAttrs(raw: string, node?: LayerNode): string[] {
-  if (!raw.trim() || KNOWN_ATTRS.has(raw)) return []
+  const trimmed = raw.trim()
+  if (!trimmed || KNOWN_ATTRS.has(raw) || trimmed === 'hud') return []
   const local = node ? TAG_LOCAL_ATTRS[node.tag.toLowerCase()] : undefined
-  if (local?.includes(raw.trim())) return []
+  if (local?.includes(trimmed)) return []
   return suggestNames(raw, node ? attrCandidates(node) : KNOWN_ATTRS)
 }
 

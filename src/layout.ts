@@ -26,6 +26,8 @@ import { fromThree, holdModelPrims, modelRevision } from './three.js'
 import { readBoxFillet, readCylinderFillet } from './mesh-round.js'
 import { openSvgPath, translateSvgPath } from './path.js'
 import { cameraAuditIssues, readPreserve, readSharp, resolveCamera } from './camera.js'
+import { buildCadAnnotationNodes, type PendingCadAnnotation } from './cad-annotations.js'
+import { parseCadSurface, parseClipPlane, parseGroundGrid, parseNurbsOverlay } from './nurbs.js'
 import { perspectiveIssues } from './perspective.js'
 import {
   backdropBlurRadius,
@@ -110,9 +112,12 @@ import type {
   BackdropFilterStep,
   BlendMode,
   BoxBorder,
+  CadSurfaceSpec,
+  ClipPlaneSpec,
   ColorFilterSpec,
   GlassSpec,
   GlowSpec,
+  GroundGridSpec,
   InkStrokeSpec,
   GradeSpec,
   LineGeometry,
@@ -123,6 +128,7 @@ import type {
   LightSpec,
   MeshMaterial,
   NoiseSpec,
+  NurbsOverlaySpec,
   Origin,
   PreviewSpec,
   OverlaySpec,
@@ -166,6 +172,10 @@ export type LayoutContext = {
   ancestorCamera?: boolean
   /** 根上的质量档，或这次渲染覆盖进来的值。镜头自己没写 quality 时用它。 */
   sceneQuality?: 'draft' | 'final'
+  /** 文档最小字号下限（像素），供 CAD 现场标注自适应字号。 */
+  minFontFloorPx?: number
+  /** 画布底色是否为深色主题。 */
+  rootDark?: boolean
 }
 
 function isClosedFlag(raw: string | undefined): boolean {
@@ -1041,9 +1051,75 @@ function shadowToggles(node: LayerNode, ctx: LayoutContext): { castShadow?: fals
   return out
 }
 
+function readCadRenderAttrs(
+  node: LayerNode,
+  ctx: LayoutContext,
+  allow = true,
+): { surface?: CadSurfaceSpec; nurbs?: NurbsOverlaySpec; clipPlane?: ClipPlaneSpec } {
+  const out: { surface?: CadSurfaceSpec; nurbs?: NurbsOverlaySpec; clipPlane?: ClipPlaneSpec } = {}
+  const rawSurface = node.attrs.surface
+  const rawNurbs = node.attrs.nurbs
+  const rawGrow = node.attrs['nurbs-grow']
+  const rawClip = node.attrs['clip-plane']
+  if (!allow) {
+    for (const [k, v] of [
+      ['surface', rawSurface],
+      ['nurbs', rawNurbs],
+      ['nurbs-grow', rawGrow],
+      ['clip-plane', rawClip],
+    ] as const) {
+      if (v != null && v.trim() !== '') {
+        ctx.issues.push({
+          level: 'warn',
+          code: 'invalid-attr',
+          path: ctx.pathPrefix,
+          message: `${k} 只写在实体或开了镜头的 layer 上`,
+          hint: '写在 <layer camera="…"> 或 <model> 上',
+        })
+      }
+    }
+    return out
+  }
+  const surf = parseCadSurface(rawSurface)
+  if (surf.error) {
+    ctx.issues.push({
+      level: 'warn',
+      code: 'invalid-attr',
+      path: ctx.pathPrefix,
+      message: surf.error,
+      hint: '可选 zebra、zebra-v、zebra-diag、zebra-metal、curvature、gaussian、overhang、blueprint、xray',
+    })
+  } else if (surf.value) out.surface = surf.value
+
+  const nurbs = parseNurbsOverlay(rawNurbs, rawGrow)
+  if (nurbs.error) {
+    ctx.issues.push({
+      level: 'warn',
+      code: 'invalid-attr',
+      path: ctx.pathPrefix,
+      message: nurbs.error,
+      hint: '可选 all、seams、uv、cage、centerlines、curves、lint、none，以及 nurbs-grow="0..1"',
+    })
+  } else if (nurbs.value) out.nurbs = nurbs.value
+
+  const clip = parseClipPlane(rawClip)
+  if (clip.error) {
+    ctx.issues.push({
+      level: 'warn',
+      code: 'invalid-attr',
+      path: ctx.pathPrefix,
+      message: clip.error,
+      hint: '写成 clip-plane="x 0"、clip-plane="y -0.2" 或 clip-plane="0.707 0 0.707 0"',
+    })
+  } else if (clip.value) out.clipPlane = clip.value
+  return out
+}
+
 function layoutDrawMeta(node: LayerNode, ctx: LayoutContext) {
   const style = parseStyle(node.attrs.style)
   const loc = node.loc
+  const hudRaw = node.attrs.hud?.trim().toLowerCase()
+  const hud = hudRaw === 'true' || hudRaw === '1' || hudRaw === 'yes'
   return {
     data: node.data,
     attr: { ...node.attrs },
@@ -1051,6 +1127,7 @@ function layoutDrawMeta(node: LayerNode, ctx: LayoutContext) {
     computed: computeDrawStyle(node, ctx, style),
     text: directTextContent(node),
     ...shadowToggles(node, ctx),
+    ...(hud ? { hud: true } : {}),
     ...(loc ? { source: formatSourceLoc(loc) } : {}),
   }
 }
@@ -2535,6 +2612,7 @@ function layoutMesh(node: LayerNode, ctx: LayoutContext): MeshLayoutNode {
     const fallback = material ? FINISHES[material.kind].color : undefined
     if (fallback) fill = fallback
   }
+  const cadAttrs = readCadRenderAttrs(node, ctx, true)
   return {
     kind: 'mesh',
     path: ctx.pathPrefix,
@@ -2550,6 +2628,7 @@ function layoutMesh(node: LayerNode, ctx: LayoutContext): MeshLayoutNode {
     mesh,
     fill,
     ...(material ? { material } : {}),
+    ...cadAttrs,
     ...readMeshLines(node, ctx),
     ...effects,
     ...layoutDrawMeta(node, ctx),
@@ -2586,6 +2665,18 @@ function layoutGround(node: LayerNode, ctx: LayoutContext): GroundLayoutNode {
     })
   }
   const shadowColor = solidPaint(rawShadow, '#000000')
+  const gridParsed = parseGroundGrid(node.attrs.grid)
+  if (gridParsed.error) {
+    ctx.issues.push({
+      level: 'warn',
+      code: 'invalid-attr',
+      path: ctx.pathPrefix,
+      message: gridParsed.error,
+      hint: '写成 grid="true"、grid="36" 或 grid="30 5 #64748b"',
+    })
+  }
+  const axes: boolean | undefined = isClosedFlag(node.attrs.axes) ? true : undefined
+  const grid: GroundGridSpec | undefined = gridParsed.value
   return {
     kind: 'ground',
     path: ctx.pathPrefix,
@@ -2601,6 +2692,8 @@ function layoutGround(node: LayerNode, ctx: LayoutContext): GroundLayoutNode {
     shadowBlur,
     shadowOpacity,
     shadowColor,
+    ...(grid ? { grid } : {}),
+    ...(axes ? { axes } : {}),
     ...layoutDrawMeta(node, ctx),
   }
 }
@@ -4216,6 +4309,7 @@ function layoutLayer(node: LayerNode, ctx: LayoutContext): LayerLayoutNode {
   const hostsCamera = wroteCameraAttr(node)
   const sceneShadows = readSceneShadows(node.attrs.shadows, hostsCamera, ctx)
   const sceneShading = readSceneShading(node.attrs.shading, hostsCamera, ctx)
+  const sceneCad = readCadRenderAttrs(node, ctx, hostsCamera)
   const tonemap = readCameraChoice(node.attrs.tonemap, ['neutral', 'agx', 'none'], 'tonemap', hostsCamera, ctx, '写成 neutral、agx 或 none')
   const lightSpace = readCameraChoice(node.attrs.light, ['world', 'camera'], 'light', hostsCamera, ctx, '写成 world 或 camera。world 让影子跟着物体，camera 把主光锁在镜头上')
   const quality = readLayerQuality(node.attrs.quality, hostsCamera, ctx.pathPrefix === 'layer', ctx)
@@ -4266,9 +4360,26 @@ function layoutLayer(node: LayerNode, ctx: LayoutContext): LayerLayoutNode {
     anchorBox: AnchorBoxMode
     coords: boolean
   }> = []
+  const pendingCad: PendingCadAnnotation[] = []
 
   for (let i = 0; i < childFvg.length; i++) {
     const ch = childFvg[i]!
+    if (ch.tag === 'cad-callout' || ch.tag === 'cad-dimension') {
+      const cadPath = nodePath(ctx.pathPrefix, ch.tag, i)
+      track(ctx, cadPath, ch)
+      if (!hostsCamera) {
+        ctx.issues.push({
+          level: 'warn',
+          code: 'invalid-child',
+          path: cadPath,
+          message: `${ch.tag} 要写在开了 camera 的 layer 里`,
+          hint: '将它作为 <layer camera="…"> 的直接子元素，与 <model> 共享同一坐标系',
+        })
+      } else {
+        pendingCad.push({ node: ch, index: i, path: cadPath })
+      }
+      continue
+    }
     if (ch.tag === 'preview') {
       notePreview(ch, ctx, nodePath(ctx.pathPrefix, ch.tag, i))
       continue
@@ -4490,6 +4601,7 @@ function layoutLayer(node: LayerNode, ctx: LayoutContext): LayerLayoutNode {
     ...(dof ? { dof } : {}),
     ...sceneShadows,
     ...sceneShading,
+    ...sceneCad,
     ...(sceneLights.length ? { lights: sceneLights } : {}),
     ...(environment ? { environment } : {}),
     ...(tonemap && tonemap !== 'neutral' ? { tonemap: tonemap as 'agx' | 'none' } : {}),
@@ -4506,6 +4618,14 @@ function layoutLayer(node: LayerNode, ctx: LayoutContext): LayerLayoutNode {
     ...layerFilters,
     ...(filters.length ? { filters } : {}),
     ...layoutDrawMeta(node, ctx),
+  }
+  if (pendingCad.length > 0 && perspective != null) {
+    const isDark = Boolean(ctx.rootDark && laid.surface?.kind !== 'blueprint')
+    const built = buildCadAnnotationNodes(pendingCad, laid, ctx.minFontFloorPx ?? 14, isDark)
+    for (const item of built) {
+      const cadLaid = layoutLayer(item.generated, { ...layerCtx, pathPrefix: item.path })
+      laid.children.push(cadLaid)
+    }
   }
   laid.ink = inkInLocal(laid, 1) ?? emptyBox()
   return laid
@@ -4862,8 +4982,21 @@ export function layoutSync(rootNode: LayerNode, assets: LayoutAssets, quality?: 
       background = rawBackground
     }
   }
-  const root = layoutLayer(rootNode, paintCtx)
   const minFont = readMinFont(attrs['min-font'], issues)
+  const shortSide = Math.min(width, height)
+  const minFontFloorPx =
+    minFont == null || minFont.mode === 'screen'
+      ? Math.max(12, Math.ceil((shortSide / 1080) * 24))
+      : minFont.mode === 'print'
+        ? Math.max(10, Math.ceil((shortSide / 1080) * 12))
+        : minFont.mode === 'px'
+          ? Math.max(8, Math.ceil(minFont.px))
+          : 14
+  const parsedBg = background !== 'transparent' ? parseColor(background) : null
+  const rootDark = parsedBg != null && 0.299 * parsedBg.r + 0.587 * parsedBg.g + 0.114 * parsedBg.b < 112
+  paintCtx.minFontFloorPx = minFontFloorPx
+  paintCtx.rootDark = rootDark
+  const root = layoutLayer(rootNode, paintCtx)
 
   root.width = width
   root.height = height

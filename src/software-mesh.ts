@@ -4,7 +4,22 @@ import { recommendBevels } from './bevel-recommend.js'
 import { readFileSync, statSync } from 'node:fs'
 import { solidPaint } from './gradient.js'
 import { parseColor } from './gradientField.js'
-import { parseGlb, type GlbPrimitive } from './glb.js'
+import { parseGlb, type CerosAnchor3D, type CerosMeshExtras, type CerosSceneExtras, type GlbPrimitive } from './glb.js'
+import {
+  buildSurfaceOverride,
+  clipMeshByPlane,
+  computeCurvatureRange,
+  paintGroundGridAndAxes,
+  paintNurbsOverlays,
+  paintSectionCaps,
+  resolveEffectiveNurbs,
+  resolveModelClipPlane,
+  scaleCerosMeshExtras,
+  scaleCerosSceneExtras,
+  type HiDepthContext,
+  type NurbsDrawJob,
+  type SectionCapGroup,
+} from './nurbs.js'
 import { heldModelPrims } from './three.js'
 import { originOffset } from './matrix.js'
 import type { MeshClip } from './mesh-cache.js'
@@ -212,6 +227,11 @@ type ModelPrim = {
   points?: boolean
   pointPx?: number
   shape?: InferredPrimShape
+  curvatures?: Float32Array
+  ceros?: CerosMeshExtras
+  cerosScene?: CerosSceneExtras
+  /** 1 个模型局部像素对应的 CAD 物理单位（例如毫米），供三维尺寸标注自动换算真实读数。 */
+  cadUnitsPerPx?: number
 }
 
 export type InferredPrimShape = {
@@ -790,6 +810,19 @@ function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
         maxY = Math.max(maxY, src[i + 1]!)
         maxZ = Math.max(maxZ, src[i + 2]!)
       }
+      if (prim.cerosScene?.freeCurves) {
+        for (const fc of prim.cerosScene.freeCurves) {
+          const pts = fc.pts
+          for (let i = 0; i + 2 < pts.length; i += 3) {
+            minX = Math.min(minX, pts[i]!)
+            minY = Math.min(minY, pts[i + 1]!)
+            minZ = Math.min(minZ, pts[i + 2]!)
+            maxX = Math.max(maxX, pts[i]!)
+            maxY = Math.max(maxY, pts[i + 1]!)
+            maxZ = Math.max(maxZ, pts[i + 2]!)
+          }
+        }
+      }
     }
     const sizeX = maxX - minX
     const sizeY = maxY - minY
@@ -805,7 +838,11 @@ function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
     shiftY = -(node.height / 2 - o.y)
   }
   const out: ModelPrim[] = []
+  const sceneUnitToMeters = prims[0]?.cerosScene?.unitToMeters ?? 0.001
+  const cadUnitsPerPx = s > 1e-9 && sceneUnitToMeters > 0 ? 1 / (s * sceneUnitToMeters) : 1
   for (const prim of prims) {
+    const scaledCeros = prim.ceros ? scaleCerosMeshExtras(prim.ceros, cx, cy, cz, s, shiftX, shiftY) : undefined
+    const scaledScene = prim.cerosScene ? scaleCerosSceneExtras(prim.cerosScene, cx, cy, cz, s, shiftX, shiftY) : undefined
     const src = prim.positions
     const positions = new Float32Array(src.length)
     for (let i = 0; i < src.length; i += 3) {
@@ -888,6 +925,10 @@ function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
       sheen: prim.sheen,
       anisotropy: prim.anisotropy,
       shape,
+      ...(prim.curvatures ? { curvatures: prim.curvatures } : {}),
+      ...(scaledCeros ? { ceros: scaledCeros } : {}),
+      ...(scaledScene ? { cerosScene: scaledScene } : {}),
+      cadUnitsPerPx,
     })
   }
   return out
@@ -965,7 +1006,97 @@ export type MeshPrim = {
   shade?: 'matte' | 'plastic' | 'metal' | 'glass'
 }
 
-/** 一只网格的图元。模型和几何体都从这里拿。投影用这些折点；窄圆角在绘制时另加。 */
+/** 提取任意三维网格节点在局部空间（与 MeshPrim 同坐标系）里的命名三维锚点，含 Ceros 导出锚点与自动包围盒基准点。 */
+export function meshAnchorsLocal(node: MeshLayoutNode): { anchors: CerosAnchor3D[]; cadUnitsPerPx: number } {
+  const anchors: CerosAnchor3D[] = []
+  const seen = new Set<string>()
+  let cadUnitsPerPx = 1
+  let minX = Infinity, minY = Infinity, minZ = Infinity
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+
+  if (node.mesh.type === 'model') {
+    const prims = buildModel(node)
+    if (prims[0]?.cadUnitsPerPx) cadUnitsPerPx = prims[0].cadUnitsPerPx
+    for (const prim of prims) {
+      const pos = prim.positions
+      for (let i = 0; i + 2 < pos.length; i += 3) {
+        minX = Math.min(minX, pos[i]!)
+        minY = Math.min(minY, pos[i + 1]!)
+        minZ = Math.min(minZ, pos[i + 2]!)
+        maxX = Math.max(maxX, pos[i]!)
+        maxY = Math.max(maxY, pos[i + 1]!)
+        maxZ = Math.max(maxZ, pos[i + 2]!)
+      }
+      if (prim.cerosScene?.anchors) {
+        for (const a of prim.cerosScene.anchors) {
+          if (!seen.has(a.name)) {
+            seen.add(a.name)
+            anchors.push(a)
+          }
+        }
+      }
+    }
+  } else {
+    const geo = geometryOf(node)
+    if (geo) {
+      const pos = geo.positions
+      for (let i = 0; i + 2 < pos.length; i += 3) {
+        minX = Math.min(minX, pos[i]!)
+        minY = Math.min(minY, pos[i + 1]!)
+        minZ = Math.min(minZ, pos[i + 2]!)
+        maxX = Math.max(maxX, pos[i]!)
+        maxY = Math.max(maxY, pos[i + 1]!)
+        maxZ = Math.max(maxZ, pos[i + 2]!)
+      }
+    }
+  }
+
+  if (Number.isFinite(minX)) {
+    const mx = (minX + maxX) * 0.5
+    const my = (minY + maxY) * 0.5
+    const mz = (minZ + maxZ) * 0.5
+    const fallbacks: CerosAnchor3D[] = [
+      { name: 'center', kind: 'part', point: [mx, my, mz] },
+      { name: 'top', kind: 'point', point: [mx, maxY, mz], normal: [0, 1, 0] },
+      { name: 'bottom', kind: 'point', point: [mx, minY, mz], normal: [0, -1, 0] },
+      { name: 'left', kind: 'point', point: [minX, my, mz], normal: [-1, 0, 0] },
+      { name: 'right', kind: 'point', point: [maxX, my, mz], normal: [1, 0, 0] },
+      { name: 'front', kind: 'point', point: [mx, my, maxZ], normal: [0, 0, 1] },
+      { name: 'back', kind: 'point', point: [mx, my, minZ], normal: [0, 0, -1] },
+      {
+        name: 'bbox_dx',
+        kind: 'dimension',
+        point: [minX, minY, maxZ],
+        pointB: [maxX, minY, maxZ],
+        value: (maxX - minX) * cadUnitsPerPx,
+        label: `${((maxX - minX) * cadUnitsPerPx).toFixed(1)} mm`,
+      },
+      {
+        name: 'bbox_dy',
+        kind: 'dimension',
+        point: [maxX, minY, maxZ],
+        pointB: [maxX, maxY, maxZ],
+        value: (maxY - minY) * cadUnitsPerPx,
+        label: `${((maxY - minY) * cadUnitsPerPx).toFixed(1)} mm`,
+      },
+      {
+        name: 'bbox_dz',
+        kind: 'dimension',
+        point: [maxX, minY, minZ],
+        pointB: [maxX, minY, maxZ],
+        value: (maxZ - minZ) * cadUnitsPerPx,
+        label: `${((maxZ - minZ) * cadUnitsPerPx).toFixed(1)} mm`,
+      },
+    ]
+    for (const fb of fallbacks) {
+      if (!seen.has(fb.name)) {
+        seen.add(fb.name)
+        anchors.push(fb)
+      }
+    }
+  }
+  return { anchors, cadUnitsPerPx }
+}
 export function meshPrims(node: MeshLayoutNode): MeshPrim[] {
   if (node.mesh.type === 'model') {
       return buildModel(node).map((prim) => ({
@@ -1117,6 +1248,12 @@ function authoredVerts(batch: Batch): Vert[] {
   return verts
 }
 
+type CadOverlayPass = {
+  grounds: GroundDraw[]
+  nurbsJobs: NurbsDrawJob[]
+  sectionCaps: SectionCapGroup[]
+}
+
 /** Fill is native. Stroke geometry still uses paintMeshLines so canvas dashes match. */
 function paintNativeLines(
   batches: Batch[],
@@ -1126,6 +1263,7 @@ function paintNativeLines(
   samplesRequested: number,
   clip: RasterRect,
   grounds: Parameters<typeof rasterizeNative>[6],
+  cadOverlays?: CadOverlayPass,
 ): MeshFrame {
   const frame = rasterizeNative(batches, layer, perspective, scale, samplesRequested, clip, grounds, true)
   const pw = frame.hiWidth ?? 0
@@ -1135,7 +1273,6 @@ function paintNativeLines(
   const originY = frame.y
   const viewW = frame.viewW ?? frame.width
   const viewH = frame.viewH ?? frame.height
-  const samples = frame.samples ?? samplesRequested
   const base = Math.max(scale, 1e-3)
   const outW = Math.max(1, Math.round(viewW * base))
   const outH = Math.max(1, Math.round(viewH * base))
@@ -1144,15 +1281,45 @@ function paintNativeLines(
   const depth = frame.depth instanceof Float32Array ? frame.depth : new Float32Array(frame.depth)
   const owners = frame.owners instanceof Int16Array ? frame.owners : new Int16Array(frame.owners)
   const stroked = batches.some((batch) => batch.lines)
+  const hasCadOverlays =
+    cadOverlays != null &&
+    (cadOverlays.nurbsJobs.length > 0 ||
+      cadOverlays.sectionCaps.length > 0 ||
+      cadOverlays.grounds.some((g) => g.node.grid != null || g.node.axes === true))
   const hiColor = color
   const canvas = pw >= outW && ph >= outH ? resolveColor(color, pw, ph, outW, outH) : resolveColor(color, pw, ph, pw, ph)
-  if (stroked) {
+  if (stroked || hasCadOverlays) {
     // Fill Pass and Vector Line Pass are decoupled: query the full high-res
     // (2×/4×) depth & owners buffer for sub-pixel visibility, draw cleaned
     // vector polylines onto an independent transparent Skia canvas with
     // analytical AA, then Alpha Over onto the resolved fill pass.
     const lineLayer = createCanvas(canvas.width, canvas.height)
-    paintMeshLines(lineLayer, batches, authored, depth, owners, pw, ph, layer, perspective, originX, originY, canvas.width / base, canvas.height / base)
+    const lctx = lineLayer.getContext('2d')
+    const hctx: HiDepthContext = {
+      canvas: lineLayer,
+      depth,
+      owners,
+      pw,
+      ph,
+      layer,
+      perspective,
+      originX,
+      originY,
+      viewW: canvas.width / base,
+      viewH: canvas.height / base,
+      transformPoint,
+      transformNormal,
+    }
+    if (cadOverlays) {
+      paintGroundGridAndAxes(lctx, cadOverlays.grounds, hctx)
+    }
+    if (stroked) {
+      paintMeshLines(lineLayer, batches, authored, depth, owners, pw, ph, layer, perspective, originX, originY, canvas.width / base, canvas.height / base)
+    }
+    if (cadOverlays) {
+      paintNurbsOverlays(lctx, cadOverlays.nurbsJobs, hctx)
+      paintSectionCaps(lctx, cadOverlays.sectionCaps, hctx)
+    }
     canvas.getContext('2d').drawImage(lineLayer, 0, 0)
   }
   const plain: MeshFrame = { canvas, x: originX, y: originY, width: canvas.width / base, height: canvas.height / base }
@@ -1192,8 +1359,14 @@ function rasterize(
   samplesRequested: number,
   clip: RasterRect,
   grounds: GroundDraw[] = [],
+  cadOverlays?: CadOverlayPass,
 ): MeshFrame {
   const stroked = batches.some((batch) => batch.lines)
+  const hasCadOverlays =
+    cadOverlays != null &&
+    (cadOverlays.nurbsJobs.length > 0 ||
+      cadOverlays.sectionCaps.length > 0 ||
+      grounds.some((g) => g.node.grid != null || g.node.axes === true))
   const nativeGrounds = grounds.map((ground) => {
     const opacity = (ground.opacity ?? 1) * ground.node.opacity
     const fill = ground.node.fill ? fillBytes(ground.node.fill, opacity) : null
@@ -1215,6 +1388,7 @@ function rasterize(
     }
   })
   const useNativeAnalyticInk =
+    !hasCadOverlays &&
     stroked &&
     !layer.dof &&
     lookDrawsLines(layer.shading) &&
@@ -1236,8 +1410,8 @@ function rasterize(
     }
     return rasterizeNative(batches, layer, perspective, scale, samplesRequested, clip, nativeGrounds, false)
   }
-  if (!stroked && !layer.dof) return rasterizeNative(batches, layer, perspective, scale, samplesRequested, clip, nativeGrounds)
-  return paintNativeLines(batches, layer, perspective, scale, samplesRequested, clip, nativeGrounds)
+  if (!stroked && !layer.dof && !hasCadOverlays) return rasterizeNative(batches, layer, perspective, scale, samplesRequested, clip, nativeGrounds)
+  return paintNativeLines(batches, layer, perspective, scale, samplesRequested, clip, nativeGrounds, cadOverlays)
 }
 
 function parseRgbaCss(css: string): [number, number, number, number] | null {
@@ -1367,6 +1541,8 @@ type PrimLineOverrides = {
   scaleOverride?: number
   shape?: InferredPrimShape
   applyShape?: boolean
+  /** Ceros B-Rep 接管内部折棱后，三角网只保留外轮廓边（crease=false），彻底剔除曲面细分伪折痕。 */
+  silhouetteOnly?: boolean
 }
 
 function meshLineFields(
@@ -1390,8 +1566,12 @@ function meshLineFields(
   const form = inferred ? inferred.form : formOf(node)
   const axis = inferred?.axis
   if (!lines) return { edges: NO_EDGES, lines: null, outline, owner, form, ...(axis ? { axis } : {}) }
+  let edges = outline ? NO_EDGES : meshEdges(positions, indices)
+  if (primOverrides?.silhouetteOnly && edges.length > 0) {
+    edges = edges.map((e) => (e.crease ? { ...e, crease: false } : e))
+  }
   return {
-    edges: outline ? NO_EDGES : meshEdges(positions, indices),
+    edges,
     lines,
     outline,
     owner,
@@ -1833,6 +2013,8 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
   const samples = input.samples === 1 || input.samples === 2 || input.samples === MESH_SAMPLES ? input.samples : MESH_SAMPLES
   const clip = input.clip ?? { x: 0, y: 0, width: layer.width, height: layer.height }
   const batches: Batch[] = []
+  const nurbsJobs: NurbsDrawJob[] = []
+  const sectionCaps: SectionCapGroup[] = []
   let nextOwner = 1
   for (const instance of meshes) {
     const node = instance.node
@@ -1842,6 +2024,8 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
     const ownerId = nextOwner++
     const owner = node.sharp ? -(ownerId + 1) : ownerId
     const opacity = (instance.opacity ?? 1) * node.opacity
+    const effectiveSurface = node.surface ?? layer.surface
+    const effectiveClipSpec = node.clipPlane ?? layer.clipPlane
     if (node.mesh.type === 'model') {
       const modelPrims = buildModel(node)
       const p1Enabled = process.env.FLEX_P1_MODEL !== '0'
@@ -1849,6 +2033,13 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
       const applyPrimShape = p1Enabled && (lookDrawsLines(layer.shading) || node.stroke !== 'none')
       const multiPartModel = modelPrims.length > 1
       const hasExplicitFill = Boolean(node.attr?.fill && node.attr.fill.trim() !== '')
+      const hasCeros = modelPrims.some((p) => p.ceros != null || p.cerosScene != null)
+      const effectiveNurbs = resolveEffectiveNurbs(node, layer, hasCeros)
+      const resolvedClip = effectiveClipSpec ? resolveModelClipPlane(effectiveClipSpec, modelPrims) : null
+      const curvRange =
+        effectiveSurface?.kind === 'curvature' || effectiveSurface?.kind === 'gaussian'
+          ? computeCurvatureRange(modelPrims.map((p) => p.curvatures))
+          : { maxAbsH: 1, maxAbsK: 1 }
       let firstPrim = true
       for (const prim of modelPrims) {
         if (prim.lines) {
@@ -1920,12 +2111,64 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
         const primOwnerId = !splitSubOwners || firstPrim ? ownerId : nextOwner++
         firstPrim = false
         const primOwner = node.sharp ? -(primOwnerId + 1) : primOwnerId
-        const painted = prim.map || prim.colors
-          ? { positions: prim.positions, normals: prim.normals, indices: prim.indices }
-          : { positions: prim.positions, normals: prim.normals, indices: prim.indices }
+        let paintedPos = prim.positions
+        let paintedNor = prim.normals
+        let paintedIdx = prim.indices
+        let paintedUvs = prim.uvs && prim.uvs.length >= (prim.positions.length / 3) * 2 ? prim.uvs : undefined
+        let paintedColors = prim.colors
+        let paintedCurv = prim.curvatures
+        const baseAlpha = byte(prim.color[3] * (instance.opacity ?? 1))
+        const baseRgba: [number, number, number, number] = [prim.color[0], prim.color[1], prim.color[2], baseAlpha]
+
+        if (resolvedClip) {
+          const clipped = clipMeshByPlane({
+            positions: paintedPos,
+            normals: paintedNor,
+            indices: paintedIdx,
+            uvs: paintedUvs,
+            colors: paintedColors,
+            curvatures: paintedCurv,
+            plane: resolvedClip,
+          })
+          paintedPos = clipped.positions
+          paintedNor = clipped.normals
+          paintedIdx = clipped.indices
+          paintedUvs = clipped.uvs
+          paintedColors = clipped.colors
+          paintedCurv = clipped.curvatures
+          if (clipped.cutSegments.length > 0) {
+            sectionCaps.push({
+              plane: resolvedClip,
+              segments: clipped.cutSegments,
+              color: baseRgba,
+              toLayer: instance.toLayer,
+              originX: o.x,
+              originY: o.y,
+              owner: primOwner,
+            })
+          }
+        }
+
+        if (effectiveNurbs && (prim.ceros || prim.cerosScene)) {
+          nurbsJobs.push({
+            ceros: prim.ceros,
+            cerosScene: prim.cerosScene,
+            nurbs: effectiveNurbs,
+            ...(resolvedClip ? { clipPlane: resolvedClip } : {}),
+            toLayer: instance.toLayer,
+            originX: o.x,
+            originY: o.y,
+            owner: primOwner,
+            baseRgba,
+            opacity,
+          })
+        }
+
+        if (paintedIdx.length < 3) continue
+
         const authored = node.material
-        const material = authored ? surfaceMaterial(authored) : prim.shade ? shadeMaterial(prim.shade) : prim.metalness >= 0.5 ? 'metal' : 'plastic'
-        const roughness = authored ? authored.roughness : prim.roughness
+        const defaultMat = authored ? surfaceMaterial(authored) : prim.shade ? shadeMaterial(prim.shade) : prim.metalness >= 0.5 ? 'metal' : 'plastic'
+        const defaultRoughness = authored ? authored.roughness : prim.roughness
         const scalars = surfaceScalars(authored, prim)
         const glass = (authored?.kind ?? prim.shade) === 'glass'
         const glow = authored?.emissive ? emissiveBytes(authored.emissive) : null
@@ -1945,39 +2188,65 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
           p1Enabled && multiPartModel && prim.shape && prim.shape.spanRadius > 0
             ? Math.min(1, Math.max(0.55, Math.sqrt(prim.shape.spanRadius / 90)))
             : undefined
+
+        const surfOverride = effectiveSurface
+          ? buildSurfaceOverride({
+              spec: effectiveSurface,
+              positions: paintedPos,
+              normals: paintedNor,
+              indices: paintedIdx,
+              curvatures: paintedCurv,
+              curvRange,
+              baseRgba,
+              toLayer: instance.toLayer,
+              originX: o.x,
+              originY: o.y,
+              layer,
+              perspective,
+              transformPoint,
+              transformNormal,
+            })
+          : null
+
+        const effectiveShading =
+          effectiveSurface?.kind === 'blueprint' || effectiveSurface?.kind === 'xray'
+            ? layer.shading ?? 'technical'
+            : layer.shading
+
         batches.push({
-          positions: painted.positions,
-          normals: painted.normals,
-          uvs: prim.uvs && prim.uvs.length >= (prim.positions.length / 3) * 2 ? prim.uvs : null,
-          indices: painted.indices,
-          r: prim.color[0],
-          g: prim.color[1],
-          b: prim.color[2],
-          a: byte(prim.color[3] * (instance.opacity ?? 1)),
-          doubleSided: prim.doubleSided,
-          shaded: true,
-          depthWrite: glass && prim.color[3] < 255 ? false : prim.color[3] >= 255,
-          castShadow: node.castShadow !== false,
+          positions: paintedPos,
+          normals: paintedNor,
+          uvs: surfOverride?.uvs ?? paintedUvs ?? null,
+          indices: paintedIdx,
+          r: surfOverride ? surfOverride.r : prim.color[0],
+          g: surfOverride ? surfOverride.g : prim.color[1],
+          b: surfOverride ? surfOverride.b : prim.color[2],
+          a: surfOverride ? surfOverride.a : baseAlpha,
+          doubleSided: resolvedClip || effectiveSurface?.kind === 'xray' ? true : prim.doubleSided,
+          shaded: surfOverride ? surfOverride.shaded : true,
+          depthWrite: surfOverride ? surfOverride.depthWrite : glass && prim.color[3] < 255 ? false : prim.color[3] >= 255,
+          castShadow: surfOverride ? surfOverride.castShadow && node.castShadow !== false : node.castShadow !== false,
           receiveShadow: false,
-          material,
-          roughness,
-          ...scalars,
-          texture: null,
-          tw: 0,
-          th: 0,
-          albedoMap: prim.map,
-          colors: prim.colors,
-          emissiveR: glow ? glow[0] : prim.emissive ? byte(prim.emissive[0] * 255) : 0,
-          emissiveG: glow ? glow[1] : prim.emissive ? byte(prim.emissive[1] * 255) : 0,
-          emissiveB: glow ? glow[2] : prim.emissive ? byte(prim.emissive[2] * 255) : 0,
+          material: surfOverride ? surfOverride.material : defaultMat,
+          roughness: surfOverride ? surfOverride.roughness : defaultRoughness,
+          ...(surfOverride ? {} : scalars),
+          texture: surfOverride?.texture ?? null,
+          tw: surfOverride?.tw ?? 0,
+          th: surfOverride?.th ?? 0,
+          albedoMap: surfOverride ? surfOverride.albedoMap : prim.map,
+          colors: surfOverride ? undefined : paintedColors,
+          emissiveR: surfOverride ? 0 : glow ? glow[0] : prim.emissive ? byte(prim.emissive[0] * 255) : 0,
+          emissiveG: surfOverride ? 0 : glow ? glow[1] : prim.emissive ? byte(prim.emissive[1] * 255) : 0,
+          emissiveB: surfOverride ? 0 : glow ? glow[2] : prim.emissive ? byte(prim.emissive[2] * 255) : 0,
           toLayer: instance.toLayer,
           originX: o.x,
           originY: o.y,
-          ...meshLineFields(node, opacity, painted.positions, painted.indices, primOwner, layer.shading, {
+          ...meshLineFields(node, opacity, paintedPos, paintedIdx, primOwner, effectiveShading, {
             fillRgb: creaseFillRgb,
             scaleOverride,
-            shape: prim.shape,
-            applyShape: applyPrimShape,
+            shape: resolvedClip ? undefined : prim.shape,
+            applyShape: applyPrimShape && !resolvedClip,
+            silhouetteOnly: Boolean(effectiveNurbs && prim.ceros),
           }),
         })
       }
@@ -1985,39 +2254,91 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
     }
     const geometry = geometryOf(node)
     if (!geometry) continue
-    const painted = { positions: geometry.positions, normals: geometry.normals, indices: geometry.indices }
+    let paintedPos = geometry.positions
+    let paintedNor = geometry.normals
+    let paintedIdx = geometry.indices
     const glass = node.material?.kind === 'glass'
     const clear = node.fill === 'none' || node.fill === 'transparent'
     const fillNone = clear && !glass
     const [r, g, b, a] = fillNone ? [0, 0, 0, 0] : clear ? [255, 255, 255, 0] : fillBytes(node.fill, opacity)
+    const baseRgba: [number, number, number, number] = [r, g, b, a]
+    const resolvedClip = effectiveClipSpec ? resolveModelClipPlane(effectiveClipSpec, [{ positions: paintedPos }]) : null
+    if (resolvedClip) {
+      const clipped = clipMeshByPlane({
+        positions: paintedPos,
+        normals: paintedNor,
+        indices: paintedIdx,
+        plane: resolvedClip,
+      })
+      paintedPos = clipped.positions
+      paintedNor = clipped.normals
+      paintedIdx = clipped.indices
+      if (clipped.cutSegments.length > 0) {
+        sectionCaps.push({
+          plane: resolvedClip,
+          segments: clipped.cutSegments,
+          color: baseRgba,
+          toLayer: instance.toLayer,
+          originX: o.x,
+          originY: o.y,
+          owner,
+        })
+      }
+    }
+    if (paintedIdx.length < 3) continue
+    const surfOverride =
+      effectiveSurface && !fillNone
+        ? buildSurfaceOverride({
+            spec: effectiveSurface,
+            positions: paintedPos,
+            normals: paintedNor,
+            indices: paintedIdx,
+            curvRange: { maxAbsH: 0.08, maxAbsK: 0.005 },
+            baseRgba,
+            toLayer: instance.toLayer,
+            originX: o.x,
+            originY: o.y,
+            layer,
+            perspective,
+            transformPoint,
+            transformNormal,
+          })
+        : null
+    const effectiveShading =
+      effectiveSurface?.kind === 'blueprint' || effectiveSurface?.kind === 'xray'
+        ? layer.shading ?? 'technical'
+        : layer.shading
     const glow = emissiveBytes(node.material?.emissive)
     batches.push({
-      positions: painted.positions,
-      normals: painted.normals,
-      uvs: null,
-      indices: painted.indices,
-      r,
-      g,
-      b,
-      a,
-      doubleSided: node.mesh.type === 'extrude',
-      shaded: !fillNone,
-      depthWrite: glass && a < 255 ? false : fillNone || a >= 255,
-      castShadow: node.castShadow !== false,
+      positions: paintedPos,
+      normals: paintedNor,
+      uvs: surfOverride?.uvs ?? null,
+      indices: paintedIdx,
+      r: surfOverride ? surfOverride.r : r,
+      g: surfOverride ? surfOverride.g : g,
+      b: surfOverride ? surfOverride.b : b,
+      a: surfOverride ? surfOverride.a : a,
+      doubleSided: resolvedClip || effectiveSurface?.kind === 'xray' ? true : node.mesh.type === 'extrude',
+      shaded: surfOverride ? surfOverride.shaded : !fillNone,
+      depthWrite: surfOverride ? surfOverride.depthWrite : glass && a < 255 ? false : fillNone || a >= 255,
+      castShadow: surfOverride ? surfOverride.castShadow && node.castShadow !== false : node.castShadow !== false,
       receiveShadow: false,
-      material: surfaceMaterial(node.material),
-      roughness: node.material?.roughness ?? 1,
-      ...surfaceScalars(node.material),
-      texture: null,
-      tw: 0,
-      th: 0,
-      emissiveR: glow?.[0] ?? 0,
-      emissiveG: glow?.[1] ?? 0,
-      emissiveB: glow?.[2] ?? 0,
+      material: surfOverride ? surfOverride.material : surfaceMaterial(node.material),
+      roughness: surfOverride ? surfOverride.roughness : node.material?.roughness ?? 1,
+      ...(surfOverride ? {} : surfaceScalars(node.material)),
+      texture: surfOverride?.texture ?? null,
+      tw: surfOverride?.tw ?? 0,
+      th: surfOverride?.th ?? 0,
+      albedoMap: surfOverride?.albedoMap,
+      emissiveR: surfOverride ? 0 : glow?.[0] ?? 0,
+      emissiveG: surfOverride ? 0 : glow?.[1] ?? 0,
+      emissiveB: surfOverride ? 0 : glow?.[2] ?? 0,
       toLayer: instance.toLayer,
       originX: o.x,
       originY: o.y,
-      ...meshLineFields(node, opacity, painted.positions, painted.indices, owner, layer.shading),
+      ...meshLineFields(node, opacity, paintedPos, paintedIdx, owner, effectiveShading, {
+        applyShape: !resolvedClip,
+      }),
     })
   }
   for (const plane of planes) {
@@ -2029,9 +2350,10 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
   }
   /* 打磨机：给光面金属定一个世界半径，内核按射线探测把棱法线转成圆弧。
    * 几何倒角那条路已经从 buildExtrudeMesh 撤掉，这里不动任何顶点。 */
-  assignBevelRadii(batches)
-  if (layer.dof && perspective !== 'parallel' && grounds.length === 0) {
+  if (!layer.surface) assignBevelRadii(batches)
+  const cadOverlays: CadOverlayPass = { grounds, nurbsJobs, sectionCaps }
+  if (layer.dof && perspective !== 'parallel' && grounds.length === 0 && nurbsJobs.length === 0 && sectionCaps.length === 0) {
     return rasterizeDofObjects(batches, layer, perspective, scale, samples, clip)
   }
-  return rasterize(batches, layer, perspective, scale, samples, clip, grounds)
+  return rasterize(batches, layer, perspective, scale, samples, clip, grounds, cadOverlays)
 }

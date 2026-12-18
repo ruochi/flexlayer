@@ -36,7 +36,7 @@ function translation(x: number, y: number, z = 0): Mat4 {
 export function ownsMeshScene(layer: LayerLayoutNode): boolean {
   if (!hasPerspective(layer.perspective)) return false
   const visit = (node: LayoutNode, blocked: boolean): boolean => {
-    if (blocked) return false
+    if (blocked || node.hud) return false
     if (node.kind === 'mesh' || node.kind === 'ground') return true
     if (node.kind !== 'layer' && node.kind !== 'flex') return false
     const nested = node !== layer && node.kind === 'layer' && hasPerspective(node.perspective)
@@ -71,6 +71,7 @@ export type GroundInstance = { node: GroundLayoutNode; toLayer: Mat4; opacity: n
 type PlaneInstance = { node: LayoutNode; peeled: LayoutNode; toLayer: Mat4 }
 
 function collectMeshes(node: LayoutNode, toParent: Mat4, ancestorOpacity: number, out: MeshInstance[], grounds: GroundInstance[] = []) {
+  if (node.hud) return
   if (node.kind === 'layer' && ownsMeshScene(node)) return
   const toLayer = mul(toParent, poseMatrix(node))
   if (node.kind === 'mesh') {
@@ -139,7 +140,7 @@ function gatherCustom(layer: LayerLayoutNode): {
   const grounds: GroundInstance[] = []
   const planes: PlaneInstance[] = []
   for (const item of cameraItems(layer)) {
-    if (item.behind) continue
+    if (item.behind || item.node.hud) continue
     if (item.kind === 'mesh') {
       meshes.push({ node: item.node as MeshLayoutNode, toLayer: item.toLayer, opacity: item.opacity })
       continue
@@ -178,6 +179,7 @@ function gather(layer: LayerLayoutNode): {
   const grounds: GroundInstance[] = []
   const planes: PlaneInstance[] = []
   for (const child of layer.children) {
+    if (child.hud) continue
     if (child.kind !== 'ground' && behindCamera(planeDepth(child), perspective)) continue
     collectMeshes(child, IDENTITY, 1, meshes, grounds)
     if (child.kind === 'mesh' || child.kind === 'ground') continue

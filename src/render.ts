@@ -6,7 +6,7 @@ import { loadNativeRender } from './native.js'
 import { applyPixelFilters } from './paint.js'
 import { applyCanvasScripts } from './run-scripts.js'
 import { buildReport } from './report.js'
-import type { GroundLayoutNode, Issue, LayerDocument, LayerLayoutNode, LayerReport, LayoutNode, RenderOptions } from './types.js'
+import type { Issue, LayerDocument, LayerLayoutNode, LayerReport, LayoutNode, RenderOptions } from './types.js'
 import { initFontsForMeasure, setFontsCacheDir } from './fonts.js'
 import type { LayerNode } from './parse.js'
 import type { CyclesRunOptions } from './cycles.js'
@@ -264,25 +264,6 @@ export type CyclesRenderResult = {
   elapsedMs: number
 }
 
-/**
- * 文档里第一块「无 fill」的地面。
- *
- * 无 fill 的地面在光栅器里只留影子，Cycles 侧要靠两次渲染把它合出来，所以渲染前
- * 先确认有没有，并把它写的 `shadow-opacity` / `shadow-blur` 带下去。
- */
-function shadowCatcherGround(doc: LayerDocument): GroundLayoutNode | null {
-  const visit = (node: LayoutNode): GroundLayoutNode | null => {
-    if (node.kind === 'ground' && node.fill == null) return node
-    if (!('children' in node)) return null
-    for (const child of node.children) {
-      const found = visit(child)
-      if (found) return found
-    }
-    return null
-  }
-  return visit(doc.root)
-}
-
 export type CyclesRenderOptions = RenderOptions & CyclesRunOptions
 
 export async function renderLayerWithCycles(
@@ -291,7 +272,6 @@ export async function renderLayerWithCycles(
 ): Promise<CyclesRenderResult> {
   const prepared = await prepareDocument(source, options)
   const { renderCycles } = await import('./cycles.js')
-  const ground = shadowCatcherGround(prepared.doc)
   const height = prepared.doc.height
   const rendered = await renderCycles(prepared.doc, {
     ...options,
@@ -368,9 +348,12 @@ async function paintOverlayPlate(
   if (!camera) return Buffer.alloc(0)
   const hollow = (node: LayoutNode): LayoutNode => {
     if (node === camera) {
-      // 相机层保留定位（宽高、透视），但内容清空：三维和层内二维都不画，
-      // 它们要么由 Cycles 出，要么本来就不可见。
-      return { ...(node as LayerLayoutNode), children: [] }
+      // 相机层保留定位与同层二维矢量 HUD 标注，清空三维实体与三维平面（已由 Cycles 出图）。
+      return {
+        ...(node as LayerLayoutNode),
+        perspective: undefined,
+        children: (node as LayerLayoutNode).children.filter((c) => c.hud),
+      }
     }
     if (node.kind === 'layer' || node.kind === 'flex' || node.kind === 'group') {
       return { ...node, children: node.children.map(hollow).filter(Boolean) } as LayoutNode

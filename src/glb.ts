@@ -47,6 +47,66 @@ export type GlbPrimitive = {
   points?: boolean
   /** 屏幕像素。不写是 1。 */
   pointPx?: number
+  /** Ceros 导出的精确解析曲率 `[mean_H, gauss_K]`，逐顶点 VEC2。 */
+  curvatures?: Float32Array
+  /** Ceros 导出的精确 B-Rep 拓扑棱线、修剪等参线、NURBS 控制网与孔轴中心线（已随网格节点变换到模型空间）。 */
+  ceros?: CerosMeshExtras
+  /** Ceros 导出的根级三维空间锚点与自由 NURBS 构造曲线（挂在该文件的首个图元上）。 */
+  cerosScene?: CerosSceneExtras
+}
+
+export type CerosEdgeRole = 'sharp' | 'tangent' | 'seam' | 'naked' | 'non_manifold'
+
+export type CerosEdge3D = {
+  role: CerosEdgeRole
+  /** 扁平三维折线坐标 `[x0, y0, z0, x1, y1, z1, ...]`。 */
+  pts: Float32Array
+  n0?: [number, number, number]
+  n1?: [number, number, number]
+}
+
+export type CerosCenterline3D = {
+  a: [number, number, number]
+  b: [number, number, number]
+  radius: number
+  kind: string
+}
+
+export type CerosAnchor3D = {
+  name: string
+  kind: string
+  point: [number, number, number]
+  pointB?: [number, number, number]
+  normal?: [number, number, number]
+  label?: string
+  value?: number
+}
+
+export type CerosMeshExtras = {
+  objectId?: string
+  name?: string
+  kind?: string
+  layer?: string
+  edges: CerosEdge3D[]
+  uvCurves: Float32Array[]
+  controlCages: Float32Array[]
+  /** 每个控制点 `[x, y, z, weight]`。 */
+  controlPoints: Array<[number, number, number, number]>
+  centerlines: CerosCenterline3D[]
+}
+
+export type CerosSceneExtras = {
+  version: number
+  unitToMeters: number
+  bboxCad?: { min: [number, number, number]; max: [number, number, number] }
+  freeCurves: Array<{
+    id?: string
+    name?: string
+    pts: Float32Array
+    controlCage?: Float32Array
+    controlPoints?: Array<[number, number, number, number]>
+  }>
+  anchors: CerosAnchor3D[]
 }
 
 type Mat4 = number[]
@@ -166,8 +226,17 @@ function readComponent(view: DataView, offset: number, type: number): number {
 type GltfJson = {
   scene?: number
   scenes?: Array<{ nodes?: number[] }>
-  nodes?: Array<{ mesh?: number; children?: number[]; matrix?: number[]; translation?: number[]; rotation?: number[]; scale?: number[] }>
-  meshes?: Array<{ primitives?: Array<{ attributes?: { POSITION?: number; NORMAL?: number }; indices?: number; material?: number; mode?: number }> }>
+  nodes?: Array<{ mesh?: number; children?: number[]; matrix?: number[]; translation?: number[]; rotation?: number[]; scale?: number[]; name?: string }>
+  meshes?: Array<{
+    name?: string
+    primitives?: Array<{
+      attributes?: { POSITION?: number; NORMAL?: number; TEXCOORD_0?: number; _CEROS_CURVATURE?: number }
+      indices?: number
+      material?: number
+      mode?: number
+    }>
+    extras?: { ceros?: unknown }
+  }>
   materials?: Array<{
     doubleSided?: boolean
     emissiveFactor?: number[]
@@ -185,6 +254,7 @@ type GltfJson = {
   }>
   accessors?: Array<{ bufferView?: number; byteOffset?: number; componentType: number; count: number; type: string }>
   bufferViews?: Array<{ byteOffset?: number; byteLength: number; byteStride?: number }>
+  extras?: { ceros?: unknown }
 }
 
 function readAccessor(json: GltfJson, bin: Buffer, index: number): number[] | null {
@@ -205,6 +275,188 @@ function readAccessor(json: GltfJson, bin: Buffer, index: number): number[] | nu
   return out
 }
 
+function parseFlatPolyline(raw: unknown, world: Mat4): Float32Array | null {
+  if (!Array.isArray(raw) || raw.length < 2) return null
+  if (typeof raw[0] === 'number') {
+    if (raw.length < 6 || raw.length % 3 !== 0) return null
+    const out = new Float32Array(raw.length)
+    for (let i = 0; i < raw.length; i += 3) {
+      const p = applyPoint(world, Number(raw[i]) || 0, Number(raw[i + 1]) || 0, Number(raw[i + 2]) || 0)
+      out[i] = p[0]
+      out[i + 1] = p[1]
+      out[i + 2] = p[2]
+    }
+    return out
+  }
+  const pts: number[] = []
+  for (const item of raw) {
+    if (!Array.isArray(item) || item.length < 3) continue
+    const p = applyPoint(world, Number(item[0]) || 0, Number(item[1]) || 0, Number(item[2]) || 0)
+    pts.push(p[0], p[1], p[2])
+  }
+  return pts.length >= 6 ? Float32Array.from(pts) : null
+}
+
+function parseCerosMeshExtras(raw: unknown, world: Mat4, normalsOf: number[]): CerosMeshExtras | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const src = raw as Record<string, unknown>
+  const edges: CerosEdge3D[] = []
+  if (Array.isArray(src.edges)) {
+    for (const item of src.edges) {
+      if (!item || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      const pts = parseFlatPolyline(rec.pts, world)
+      if (!pts) continue
+      const roleRaw = typeof rec.role === 'string' ? rec.role : 'sharp'
+      const role: CerosEdgeRole =
+        roleRaw === 'tangent' || roleRaw === 'seam' || roleRaw === 'naked' || roleRaw === 'non_manifold'
+          ? roleRaw
+          : 'sharp'
+      const n0Raw = Array.isArray(rec.n0) && rec.n0.length >= 3 ? rec.n0 : null
+      const n1Raw = Array.isArray(rec.n1) && rec.n1.length >= 3 ? rec.n1 : null
+      edges.push({
+        role,
+        pts,
+        ...(n0Raw ? { n0: applyNormal(normalsOf, Number(n0Raw[0]) || 0, Number(n0Raw[1]) || 0, Number(n0Raw[2]) || 0) } : {}),
+        ...(n1Raw ? { n1: applyNormal(normalsOf, Number(n1Raw[0]) || 0, Number(n1Raw[1]) || 0, Number(n1Raw[2]) || 0) } : {}),
+      })
+    }
+  }
+  const uvCurves: Float32Array[] = []
+  if (Array.isArray(src.uvCurves)) {
+    for (const poly of src.uvCurves) {
+      const pts = parseFlatPolyline(poly, world)
+      if (pts) uvCurves.push(pts)
+    }
+  }
+  const controlCages: Float32Array[] = []
+  if (Array.isArray(src.controlCages)) {
+    for (const seg of src.controlCages) {
+      const pts = parseFlatPolyline(seg, world)
+      if (pts) controlCages.push(pts)
+    }
+  }
+  const controlPoints: Array<[number, number, number, number]> = []
+  if (Array.isArray(src.controlPoints)) {
+    for (const cp of src.controlPoints) {
+      if (!Array.isArray(cp) || cp.length < 3) continue
+      const p = applyPoint(world, Number(cp[0]) || 0, Number(cp[1]) || 0, Number(cp[2]) || 0)
+      const w = cp.length >= 4 && Number.isFinite(Number(cp[3])) ? Number(cp[3]) : 1
+      controlPoints.push([p[0], p[1], p[2], w])
+    }
+  }
+  const centerlines: CerosCenterline3D[] = []
+  if (Array.isArray(src.centerlines)) {
+    const scaleApprox = Math.cbrt(Math.abs(
+      world[0]! * (world[5]! * world[10]! - world[6]! * world[9]!) -
+      world[1]! * (world[4]! * world[10]! - world[6]! * world[8]!) +
+      world[2]! * (world[4]! * world[9]! - world[5]! * world[8]!),
+    )) || 1
+    for (const cl of src.centerlines) {
+      if (!cl || typeof cl !== 'object') continue
+      const rec = cl as Record<string, unknown>
+      if (!Array.isArray(rec.a) || rec.a.length < 3 || !Array.isArray(rec.b) || rec.b.length < 3) continue
+      const a = applyPoint(world, Number(rec.a[0]) || 0, Number(rec.a[1]) || 0, Number(rec.a[2]) || 0)
+      const b = applyPoint(world, Number(rec.b[0]) || 0, Number(rec.b[1]) || 0, Number(rec.b[2]) || 0)
+      centerlines.push({
+        a,
+        b,
+        radius: (Number(rec.radius) || 0) * scaleApprox,
+        kind: typeof rec.kind === 'string' ? rec.kind : 'hole',
+      })
+    }
+  }
+  if (!edges.length && !uvCurves.length && !controlCages.length && !controlPoints.length && !centerlines.length) {
+    return undefined
+  }
+  return {
+    ...(typeof src.objectId === 'string' ? { objectId: src.objectId } : {}),
+    ...(typeof src.name === 'string' ? { name: src.name } : {}),
+    ...(typeof src.kind === 'string' ? { kind: src.kind } : {}),
+    ...(typeof src.layer === 'string' ? { layer: src.layer } : {}),
+    edges,
+    uvCurves,
+    controlCages,
+    controlPoints,
+    centerlines,
+  }
+}
+
+function parseCerosSceneExtras(raw: unknown): CerosSceneExtras | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const src = raw as Record<string, unknown>
+  const freeCurves: CerosSceneExtras['freeCurves'] = []
+  if (Array.isArray(src.freeCurves)) {
+    for (const item of src.freeCurves) {
+      if (!item || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      const pts = parseFlatPolyline(rec.points ?? rec.pts, IDENTITY)
+      if (!pts) continue
+      const rawCage =
+        Array.isArray(rec.controlCages) && Array.isArray(rec.controlCages[0]) ? rec.controlCages[0] : rec.controlCage
+      const controlCage = parseFlatPolyline(rawCage, IDENTITY) ?? undefined
+      const controlPoints: Array<[number, number, number, number]> = []
+      if (Array.isArray(rec.controlPoints)) {
+        for (const cp of rec.controlPoints) {
+          if (!Array.isArray(cp) || cp.length < 3) continue
+          controlPoints.push([Number(cp[0]) || 0, Number(cp[1]) || 0, Number(cp[2]) || 0, cp.length >= 4 ? Number(cp[3]) || 1 : 1])
+        }
+      }
+      freeCurves.push({
+        ...(typeof rec.id === 'string' ? { id: rec.id } : {}),
+        ...(typeof rec.name === 'string' ? { name: rec.name } : {}),
+        pts,
+        ...(controlCage ? { controlCage } : {}),
+        ...(controlPoints.length ? { controlPoints } : {}),
+      })
+    }
+  }
+  const anchors: CerosAnchor3D[] = []
+  if (Array.isArray(src.anchors)) {
+    for (const item of src.anchors) {
+      if (!item || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      if (typeof rec.name !== 'string' || !Array.isArray(rec.point) || rec.point.length < 3) continue
+      const point: [number, number, number] = [Number(rec.point[0]) || 0, Number(rec.point[1]) || 0, Number(rec.point[2]) || 0]
+      const pointB =
+        Array.isArray(rec.pointB) && rec.pointB.length >= 3
+          ? ([Number(rec.pointB[0]) || 0, Number(rec.pointB[1]) || 0, Number(rec.pointB[2]) || 0] as [number, number, number])
+          : undefined
+      const normal =
+        Array.isArray(rec.normal) && rec.normal.length >= 3
+          ? ([Number(rec.normal[0]) || 0, Number(rec.normal[1]) || 0, Number(rec.normal[2]) || 0] as [number, number, number])
+          : undefined
+      anchors.push({
+        name: rec.name,
+        kind: typeof rec.kind === 'string' ? rec.kind : 'point',
+        point,
+        ...(pointB ? { pointB } : {}),
+        ...(normal ? { normal } : {}),
+        ...(typeof rec.label === 'string' ? { label: rec.label } : {}),
+        ...(typeof rec.value === 'number' && Number.isFinite(rec.value) ? { value: rec.value } : {}),
+      })
+    }
+  }
+  if (!freeCurves.length && !anchors.length && typeof src.unitToMeters !== 'number') return undefined
+  let bboxCad: CerosSceneExtras['bboxCad']
+  if (src.bboxCad && typeof src.bboxCad === 'object') {
+    const bb = src.bboxCad as Record<string, unknown>
+    if (Array.isArray(bb.min) && bb.min.length >= 3 && Array.isArray(bb.max) && bb.max.length >= 3) {
+      bboxCad = {
+        min: [Number(bb.min[0]) || 0, Number(bb.min[1]) || 0, Number(bb.min[2]) || 0],
+        max: [Number(bb.max[0]) || 0, Number(bb.max[1]) || 0, Number(bb.max[2]) || 0],
+      }
+    }
+  }
+  return {
+    version: typeof src.version === 'number' ? src.version : 1,
+    unitToMeters: typeof src.unitToMeters === 'number' && src.unitToMeters > 0 ? src.unitToMeters : 0.001,
+    ...(bboxCad ? { bboxCad } : {}),
+    freeCurves,
+    anchors,
+  }
+}
+
 function chunk(primitives: GlbPrimitive[], json: GltfJson, bin: Buffer) {
   const scenes = json.scenes ?? []
   const scene = scenes[json.scene ?? 0] ?? scenes[0]
@@ -218,6 +470,10 @@ function chunk(primitives: GlbPrimitive[], json: GltfJson, bin: Buffer) {
     for (const child of node.children ?? []) walk(child, world)
   }
   for (const index of roots) walk(index, IDENTITY)
+  const cerosScene = parseCerosSceneExtras(json.extras?.ceros)
+  if (cerosScene && primitives.length > 0) {
+    primitives[0]!.cerosScene = cerosScene
+  }
   return primitives
 }
 
@@ -225,6 +481,8 @@ function emitMesh(json: GltfJson, bin: Buffer, meshIndex: number, world: Mat4, o
   const mesh = json.meshes?.[meshIndex]
   if (!mesh?.primitives) return
   const normalsOf = normalMat(world)
+  const meshCeros = parseCerosMeshExtras(mesh.extras?.ceros, world, normalsOf)
+  let attachedCeros = false
   for (const prim of mesh.primitives) {
     if (prim.mode != null && prim.mode !== 4) continue
     const posIndex = prim.attributes?.POSITION
@@ -252,6 +510,22 @@ function emitMesh(json: GltfJson, bin: Buffer, meshIndex: number, world: Mat4, o
         }
       }
     }
+    let uvs: Float32Array | undefined
+    const uvIndex = prim.attributes?.TEXCOORD_0
+    if (uvIndex != null) {
+      const rawUv = readAccessor(json, bin, uvIndex)
+      if (rawUv && rawUv.length === (rawPos.length / 3) * 2) {
+        uvs = Float32Array.from(rawUv)
+      }
+    }
+    let curvatures: Float32Array | undefined
+    const curvIndex = prim.attributes?._CEROS_CURVATURE
+    if (curvIndex != null) {
+      const rawCurv = readAccessor(json, bin, curvIndex)
+      if (rawCurv && rawCurv.length === (rawPos.length / 3) * 2) {
+        curvatures = Float32Array.from(rawCurv)
+      }
+    }
     let indices: Uint32Array | undefined
     if (prim.indices != null) {
       const raw = readAccessor(json, bin, prim.indices)
@@ -270,9 +544,13 @@ function emitMesh(json: GltfJson, bin: Buffer, meshIndex: number, world: Mat4, o
     const anisotropy = ext.KHR_materials_anisotropy?.anisotropyStrength
     const strength = ext.KHR_materials_emissive_strength?.emissiveStrength
     const emit = material?.emissiveFactor
+    const cerosForPrim = !attachedCeros && meshCeros ? (attachedCeros = true, meshCeros) : undefined
     out.push({
       positions,
       normals,
+      ...(uvs ? { uvs } : {}),
+      ...(curvatures ? { curvatures } : {}),
+      ...(cerosForPrim ? { ceros: cerosForPrim } : {}),
       indices,
       color: [factor[0] ?? 1, factor[1] ?? 1, factor[2] ?? 1, factor[3] ?? 1],
       roughness: pbr?.roughnessFactor ?? 0.65,

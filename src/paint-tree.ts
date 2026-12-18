@@ -273,7 +273,36 @@ export function packPaintTree(doc: LayerDocument, options: PackOptions): PackedP
           }
         }
       }
-      if (!out.meshFrame) out.children = node.children.map((child) => packNode(child, skipMesh))
+      if (out.meshFrame) {
+        const hudKids = node.children.filter((child) => child.hud)
+        if (hudKids.length > 0) {
+          const meshCarrier: Record<string, unknown> = {
+            kind: 'layer',
+            path: `${node.path}/#mesh`,
+            x: 0,
+            y: 0,
+            width: node.width,
+            height: node.height,
+            opacity: 1,
+            rotate: 0,
+            rotateX: 0,
+            rotateY: 0,
+            z: 0,
+            scaleX: 1,
+            scaleY: 1,
+            originX: node.width / 2,
+            originY: node.height / 2,
+            meshFrame: out.meshFrame,
+          }
+          delete out.meshFrame
+          delete out.perspective
+          delete out.vanishX
+          delete out.vanishY
+          out.children = [meshCarrier, ...hudKids.map((child) => packNode(child, true))]
+        }
+      } else {
+        out.children = node.children.map((child) => packNode(child, skipMesh))
+      }
     }
     return out
   }

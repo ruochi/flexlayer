@@ -227,6 +227,16 @@ export namespace JSX {
         shadows?: 'none' | 'auto' | string
         /** 这一台镜头的画法。不写是 studio。toon、technical、manga 盖住镜头下的实体 */
         shading?: 'studio' | 'toon' | 'technical' | 'manga' | string
+        /** CAD / NURBS 曲面检测材质：zebra、zebra-v、zebra-diag、zebra-metal、curvature、gaussian、overhang、blueprint、xray */
+        surface?: string
+        /** Ceros NURBS 工程拓扑叠加层：all、seams、uv、cage、centerlines、curves、lint、none */
+        nurbs?: string
+        /** NURBS 等参线与构造曲线生长进度 0..1 */
+        'nurbs-grow'?: number | string
+        /** 三维动态剖切平面：例如 "x 0"、"z -0.15" */
+        'clip-plane'?: string
+        /** 落在镜头 layer 内作为同坐标系二维矢量标注叠在三维画面上方 */
+        hud?: boolean | string
         /** 环境。studio、none，或 hdr 资源名 */
         environment?: string
         /** 色调映射。neutral、agx、none */
@@ -419,6 +429,10 @@ export namespace JSX {
       'shadow-opacity'?: number | string
       /** 影子颜色。默认 #000000 */
       'shadow-color'?: string
+      /** 透视工程基准网格：true、"36" 或 "30 5 #64748b" */
+      grid?: boolean | number | string
+      /** 是否在地面原点绘制三维 RGB X/Y/Z 坐标轴 */
+      axes?: boolean | string
       rotate?: number | string
       rotateX?: number | string
       rotateY?: number | string
@@ -440,6 +454,44 @@ export namespace JSX {
       /** 可见线在交叉处把更远的线断开，屏幕像素 */
       halo?: number | string
       material?: MaterialValue
+      surface?: string
+      nurbs?: string
+      'nurbs-grow'?: number | string
+      'clip-plane'?: string
+    }
+    /** 同坐标系三维转二维工程引出标注：自动投射三维锚点、折线引出并垂直防碰撞排布。 */
+    'cad-callout': LayerNodeBase & {
+      /** "#modelId:anchorName" 或 "anchorName" */
+      target?: string
+      /** 归一化三维坐标 "x y z" 或二维坐标 "x y" */
+      at?: string
+      label?: string
+      sub?: string
+      side?: 'auto' | 'left' | 'right' | string
+      dx?: number | string
+      dy?: number | string
+      color?: string
+      accent?: string
+      bg?: string
+      'border-color'?: string
+      'font-size'?: number | string
+      'dot-radius'?: number | string
+    }
+    /** 同坐标系三维转二维机械工程尺寸标注：自动换算 CAD 物理毫米读数并绘制双箭头与尺寸界线。 */
+    'cad-dimension': LayerNodeBase & {
+      /** 双点尺寸锚点，例如 "#modelId:bbox_dx" */
+      target?: string
+      from?: string
+      to?: string
+      label?: string
+      unit?: string
+      decimals?: number | string
+      offset?: number | string
+      dx?: number | string
+      dy?: number | string
+      color?: string
+      bg?: string
+      'font-size'?: number | string
     }
     curve: LayerGraphic & LayerLinePaint & { points?: string; closed?: boolean | string }
     h1: LayerHtml

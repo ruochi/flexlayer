@@ -3,7 +3,7 @@ export { applyCanvasFont, DEFAULT_FONT_FAMILY, initFonts, registerFontPath } fro
 export { renderLayer, checkLayer, type RenderResult, type RgbaRenderResult } from './render.js'
 export { pickLayer, pickNode, type PickHit, type PickOptions, type PickPoint, type PickResult } from './pick.js'
 export { loadNativeRender, type NativeRender } from './native.js'
-export { layer, create, type CreatedLayer, type MeshEdgeKind, type MeshPoint, type MeshProjectedEdge, type PlacedChar, type PlacedElement, type PlacedLine, type PlacedMask, type PlacedText } from './canvas.js'
+export { layer, create, type CreatedLayer, type MeshEdgeKind, type MeshPoint, type MeshProjectedEdge, type PlacedChar, type PlacedElement, type PlacedLine, type PlacedMask, type PlacedText, type ProjectedAnchor } from './canvas.js'
 export { registerComponent, arrowComponent, type ComponentFn, type ComponentProps } from './components.js'
 export { glyph, type Glyph, type GlyphInk, type GlyphOptions } from './glyph.js'
 export { Path2D } from './geom-path.js'

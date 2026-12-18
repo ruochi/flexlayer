@@ -2047,6 +2047,9 @@ function paintBody(ctx: PaintCtx, node: LayoutNode, debug: boolean, t: number, s
     if (meshFrame && meshFrame.width > 0 && meshFrame.height > 0) {
       ctx.imageSmoothingEnabled = true
       ctx.drawImage(meshFrame.canvas, meshFrame.x, meshFrame.y, meshFrame.width, meshFrame.height)
+      for (const ch of node.children) {
+        if (ch.hud) paintNode(ctx, ch, debug, t, state)
+      }
     } else if (meshFrame) {
       // 投影落在可见范围外，这一层不再走二维透视。
     } else if (node.kind === 'layer' && hasPerspective(node.perspective) && (cameraSceneCustom(node) || node.children.some(has3dPose))) {
