@@ -2543,7 +2543,15 @@ function layoutMesh(node: LayerNode, ctx: LayoutContext): MeshLayoutNode {
           code: 'missing-model',
           path: ctx.pathPrefix,
           message,
-          hint: 'src 相对 .layer 所在目录，例如 <model src="hero.glb" />。tsx 里也可以写 object={mesh}',
+          hint: 'src 相对 .layer 所在目录，例如 <model src="hero.glb" /> 或 <model src="assembly.glb#impeller" />。tsx 里也可以写 object={mesh}',
+        })
+      } else if (resolved.emptyNegatedSelector) {
+        ctx.issues.push({
+          level: 'warn',
+          code: 'invalid-attr',
+          path: ctx.pathPrefix,
+          message: `无法解析 model 的零件选择器: ${src.trim()}`,
+          hint: '在 # 后写零件名，例如 src="assembly.glb#impeller" 或 src="assembly.glb#!housing"',
         })
       }
       const span = resolved.file ? glbSpan(resolved.file) ?? undefined : undefined
@@ -2552,6 +2560,7 @@ function layoutMesh(node: LayerNode, ctx: LayoutContext): MeshLayoutNode {
         type: 'model',
         src,
         ...(resolved.file ? { file: resolved.file } : {}),
+        ...(resolved.partSelector ? { part: resolved.partSelector } : {}),
         ...(span ? { span } : {}),
         ...(unit != null ? { unit } : {}),
         ...(bounds ? { bounds } : {}),

@@ -1,21 +1,24 @@
 import { createCanvas, type Canvas, type CanvasRenderingContext2D } from '@napi-rs/canvas'
 import { MESH_SAMPLES, resolveGrid } from './tri-raster.mjs'
 import { recommendBevels } from './bevel-recommend.js'
-import { readFileSync, statSync } from 'node:fs'
+import { statSync } from 'node:fs'
 import { solidPaint } from './gradient.js'
 import { parseColor } from './gradientField.js'
-import { parseGlb, type CerosAnchor3D, type CerosMeshExtras, type CerosSceneExtras, type GlbPrimitive } from './glb.js'
+import { readParsedGlb, type CerosAnchor3D, type CerosMeshExtras, type CerosSceneExtras, type GlbPrimitive } from './glb.js'
 import {
   buildSurfaceOverride,
   clipMeshByPlane,
   computeCurvatureRange,
+  matchesPartSelector,
   paintGroundGridAndAxes,
   paintNurbsOverlays,
   paintSectionCaps,
+  parsePartSelector,
   resolveEffectiveNurbs,
   resolveModelClipPlane,
   scaleCerosMeshExtras,
   scaleCerosSceneExtras,
+  type AssemblyBounds3D,
   type HiDepthContext,
   type NurbsDrawJob,
   type SectionCapGroup,
@@ -228,8 +231,10 @@ type ModelPrim = {
   pointPx?: number
   shape?: InferredPrimShape
   curvatures?: Float32Array
+  partName?: string
   ceros?: CerosMeshExtras
   cerosScene?: CerosSceneExtras
+  assemblyBounds?: AssemblyBounds3D
   /** 1 个模型局部像素对应的 CAD 物理单位（例如毫米），供三维尺寸标注自动换算真实读数。 */
   cadUnitsPerPx?: number
 }
@@ -268,7 +273,8 @@ function modelCacheKey(node: MeshLayoutNode): string | null {
   if (node.mesh.type !== 'model') return null
   const mesh = node.mesh
   const unit = mesh.unit != null && mesh.unit > 0 ? `|u${quantGeometry(mesh.unit)}` : ''
-  const tail = `${quantGeometry(node.width)}|${quantGeometry(node.height)}|${quantGeometry(node.opacity)}|${originKey(node)}${unit}`
+  const part = mesh.part ? `|p:${mesh.part}` : ''
+  const tail = `${quantGeometry(node.width)}|${quantGeometry(node.height)}|${quantGeometry(node.opacity)}|${originKey(node)}${unit}${part}`
   if (mesh.revision) return `mem|${mesh.revision}|${tail}`
   if (!mesh.file) return null
   let stamp = 'missing'
@@ -774,13 +780,41 @@ function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
   let prims = heldModelPrims(mesh)
   if (!prims) {
     if (!mesh.file) return []
-    try {
-      prims = parseGlb(readFileSync(mesh.file))
-    } catch {
-      return []
-    }
+    const cached = readParsedGlb(mesh.file)
+    if (!cached) return []
+    prims = cached.prims
   }
   const useUnit = mesh.unit != null && mesh.unit > 0
+  let rawMinX = Infinity
+  let rawMinY = Infinity
+  let rawMinZ = Infinity
+  let rawMaxX = -Infinity
+  let rawMaxY = -Infinity
+  let rawMaxZ = -Infinity
+  for (const prim of prims) {
+    const src = prim.positions
+    for (let i = 0; i < src.length; i += 3) {
+      rawMinX = Math.min(rawMinX, src[i]!)
+      rawMinY = Math.min(rawMinY, src[i + 1]!)
+      rawMinZ = Math.min(rawMinZ, src[i + 2]!)
+      rawMaxX = Math.max(rawMaxX, src[i]!)
+      rawMaxY = Math.max(rawMaxY, src[i + 1]!)
+      rawMaxZ = Math.max(rawMaxZ, src[i + 2]!)
+    }
+    if (prim.cerosScene?.freeCurves) {
+      for (const fc of prim.cerosScene.freeCurves) {
+        const pts = fc.pts
+        for (let i = 0; i + 2 < pts.length; i += 3) {
+          rawMinX = Math.min(rawMinX, pts[i]!)
+          rawMinY = Math.min(rawMinY, pts[i + 1]!)
+          rawMinZ = Math.min(rawMinZ, pts[i + 2]!)
+          rawMaxX = Math.max(rawMaxX, pts[i]!)
+          rawMaxY = Math.max(rawMaxY, pts[i + 1]!)
+          rawMaxZ = Math.max(rawMaxZ, pts[i + 2]!)
+        }
+      }
+    }
+  }
   let cx = 0
   let cy = 0
   let cz = 0
@@ -794,55 +828,39 @@ function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
     shiftX = localX - o.x
     shiftY = o.y - localY
   } else if (!useUnit) {
-    let minX = Infinity
-    let minY = Infinity
-    let minZ = Infinity
-    let maxX = -Infinity
-    let maxY = -Infinity
-    let maxZ = -Infinity
-    for (const prim of prims) {
-      const src = prim.positions
-      for (let i = 0; i < src.length; i += 3) {
-        minX = Math.min(minX, src[i]!)
-        minY = Math.min(minY, src[i + 1]!)
-        minZ = Math.min(minZ, src[i + 2]!)
-        maxX = Math.max(maxX, src[i]!)
-        maxY = Math.max(maxY, src[i + 1]!)
-        maxZ = Math.max(maxZ, src[i + 2]!)
-      }
-      if (prim.cerosScene?.freeCurves) {
-        for (const fc of prim.cerosScene.freeCurves) {
-          const pts = fc.pts
-          for (let i = 0; i + 2 < pts.length; i += 3) {
-            minX = Math.min(minX, pts[i]!)
-            minY = Math.min(minY, pts[i + 1]!)
-            minZ = Math.min(minZ, pts[i + 2]!)
-            maxX = Math.max(maxX, pts[i]!)
-            maxY = Math.max(maxY, pts[i + 1]!)
-            maxZ = Math.max(maxZ, pts[i + 2]!)
-          }
-        }
-      }
-    }
-    const sizeX = maxX - minX
-    const sizeY = maxY - minY
+    const sizeX = rawMaxX - rawMinX
+    const sizeY = rawMaxY - rawMinY
     const sx = sizeX > 1e-6 ? node.width / sizeX : Infinity
     const sy = sizeY > 1e-6 ? node.height / sizeY : Infinity
     s = Math.min(sx, sy)
     if (!Number.isFinite(s) || s <= 0) return []
-    cx = (minX + maxX) / 2
-    cy = (minY + maxY) / 2
-    cz = (minZ + maxZ) / 2
+    cx = (rawMinX + rawMaxX) / 2
+    cy = (rawMinY + rawMaxY) / 2
+    cz = (rawMinZ + rawMaxZ) / 2
     const o = originOffset(node.origin, node.width, node.height)
     shiftX = node.width / 2 - o.x
     shiftY = -(node.height / 2 - o.y)
   }
-  const out: ModelPrim[] = []
-  const sceneUnitToMeters = prims[0]?.cerosScene?.unitToMeters ?? 0.001
+  const assemblyBounds: AssemblyBounds3D | undefined = Number.isFinite(rawMinX)
+    ? {
+        minX: (rawMinX - cx) * s + shiftX,
+        minY: (rawMinY - cy) * s + shiftY,
+        minZ: (rawMinZ - cz) * s,
+        maxX: (rawMaxX - cx) * s + shiftX,
+        maxY: (rawMaxY - cy) * s + shiftY,
+        maxZ: (rawMaxZ - cz) * s,
+      }
+    : undefined
+  const rawScene = prims[0]?.cerosScene
+  const sceneUnitToMeters = rawScene?.unitToMeters ?? 0.001
   const cadUnitsPerPx = s > 1e-9 && sceneUnitToMeters > 0 ? 1 / (s * sceneUnitToMeters) : 1
-  for (const prim of prims) {
+  const selector = parsePartSelector(mesh.part)
+  const activePrims = selector ? prims.filter((p) => matchesPartSelector(p.ceros, p.partName, selector)) : prims
+  if (activePrims.length === 0) return []
+
+  const out: ModelPrim[] = []
+  for (const prim of activePrims) {
     const scaledCeros = prim.ceros ? scaleCerosMeshExtras(prim.ceros, cx, cy, cz, s, shiftX, shiftY) : undefined
-    const scaledScene = prim.cerosScene ? scaleCerosSceneExtras(prim.cerosScene, cx, cy, cz, s, shiftX, shiftY) : undefined
     const src = prim.positions
     const positions = new Float32Array(src.length)
     for (let i = 0; i < src.length; i += 3) {
@@ -870,6 +888,9 @@ function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
         doubleSided: true,
         lines: true,
         linePx: prim.linePx && prim.linePx > 0 ? prim.linePx : 1,
+        ...(prim.partName ? { partName: prim.partName } : {}),
+        ...(assemblyBounds ? { assemblyBounds } : {}),
+        cadUnitsPerPx,
       })
       continue
     }
@@ -892,6 +913,9 @@ function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
         doubleSided: true,
         points: true,
         pointPx: prim.pointPx && prim.pointPx > 0 ? prim.pointPx : 1,
+        ...(prim.partName ? { partName: prim.partName } : {}),
+        ...(assemblyBounds ? { assemblyBounds } : {}),
+        cadUnitsPerPx,
       })
       continue
     }
@@ -926,10 +950,70 @@ function buildModelFresh(node: MeshLayoutNode): ModelPrim[] {
       anisotropy: prim.anisotropy,
       shape,
       ...(prim.curvatures ? { curvatures: prim.curvatures } : {}),
+      ...(prim.partName ? { partName: prim.partName } : {}),
       ...(scaledCeros ? { ceros: scaledCeros } : {}),
-      ...(scaledScene ? { cerosScene: scaledScene } : {}),
+      ...(assemblyBounds ? { assemblyBounds } : {}),
       cadUnitsPerPx,
     })
+  }
+  if (rawScene && out.length > 0) {
+    let scaledScene = scaleCerosSceneExtras(rawScene, cx, cy, cz, s, shiftX, shiftY)
+    if (selector) {
+      let selMinX = Infinity, selMinY = Infinity, selMinZ = Infinity
+      let selMaxX = -Infinity, selMaxY = -Infinity, selMaxZ = -Infinity
+      for (const p of out) {
+        const pos = p.positions
+        for (let i = 0; i + 2 < pos.length; i += 3) {
+          selMinX = Math.min(selMinX, pos[i]!)
+          selMinY = Math.min(selMinY, pos[i + 1]!)
+          selMinZ = Math.min(selMinZ, pos[i + 2]!)
+          selMaxX = Math.max(selMaxX, pos[i]!)
+          selMaxY = Math.max(selMaxY, pos[i + 1]!)
+          selMaxZ = Math.max(selMaxZ, pos[i + 2]!)
+        }
+      }
+      const diag = Number.isFinite(selMinX)
+        ? Math.hypot(selMaxX - selMinX, selMaxY - selMinY, selMaxZ - selMinZ)
+        : 0
+      const tol = Math.max(2, diag * 0.06)
+      const inSelBox = (pt: [number, number, number]) =>
+        Number.isFinite(selMinX) &&
+        pt[0] >= selMinX - tol &&
+        pt[0] <= selMaxX + tol &&
+        pt[1] >= selMinY - tol &&
+        pt[1] <= selMaxY + tol &&
+        pt[2] >= selMinZ - tol &&
+        pt[2] <= selMaxZ + tol
+      const metaStub = (objectId?: string, name?: string): CerosMeshExtras => ({
+        ...(objectId ? { objectId } : {}),
+        ...(name ? { name } : {}),
+        edges: [],
+        uvCurves: [],
+        controlCages: [],
+        controlPoints: [],
+        centerlines: [],
+      })
+      scaledScene = {
+        ...scaledScene,
+        anchors: scaledScene.anchors.filter((a) => {
+          if (a.ownerObjectId || a.ownerName) {
+            return matchesPartSelector(metaStub(a.ownerObjectId, a.ownerName), a.ownerName, selector)
+          }
+          return inSelBox(a.point)
+        }),
+        freeCurves: scaledScene.freeCurves.filter((fc) => {
+          if (fc.id || fc.name) {
+            if (matchesPartSelector(metaStub(fc.id, fc.name), fc.name, selector)) return true
+            if (!selector.exclude && fc.pts.length >= 3) {
+              return inSelBox([fc.pts[0]!, fc.pts[1]!, fc.pts[2]!])
+            }
+            return false
+          }
+          return fc.pts.length >= 3 && inSelBox([fc.pts[0]!, fc.pts[1]!, fc.pts[2]!])
+        }),
+      }
+    }
+    out[0]!.cerosScene = scaledScene
   }
   return out
 }
@@ -1004,6 +1088,8 @@ export type MeshPrim = {
    * `transmission 1 / ior 2.42` 会被压成一块不透光的灰多面体。
    */
   shade?: 'matte' | 'plastic' | 'metal' | 'glass'
+  /** 装配体未筛选前的共享局部包围盒，保证 `#partSelector` 与 `clip-plane` 对齐。 */
+  assemblyBounds?: AssemblyBounds3D
 }
 
 /** 提取任意三维网格节点在局部空间（与 MeshPrim 同坐标系）里的命名三维锚点，含 Ceros 导出锚点与自动包围盒基准点。 */
@@ -1098,12 +1184,15 @@ export function meshAnchorsLocal(node: MeshLayoutNode): { anchors: CerosAnchor3D
   return { anchors, cadUnitsPerPx }
 }
 export function meshPrims(node: MeshLayoutNode): MeshPrim[] {
+  const glass = node.material?.kind === 'glass'
+  const clear = node.fill === 'none' || node.fill === 'transparent'
+  const fillNone = clear && !glass
   if (node.mesh.type === 'model') {
-      return buildModel(node).map((prim) => ({
+    return buildModel(node).map((prim) => ({
       positions: prim.positions,
       normals: prim.normals,
       indices: prim.lines || prim.points ? new Uint32Array(0) : prim.indices,
-      alpha: prim.color[3],
+      alpha: fillNone ? 0 : prim.color[3],
       doubleSided: prim.doubleSided,
       ...(prim.uvs && prim.uvs.length > 0 ? { uvs: prim.uvs } : {}),
       ...(prim.map ? { map: prim.map } : {}),
@@ -1118,6 +1207,7 @@ export function meshPrims(node: MeshLayoutNode): MeshPrim[] {
       ...(prim.sheen != null ? { sheen: prim.sheen } : {}),
       ...(prim.anisotropy != null ? { anisotropy: prim.anisotropy } : {}),
       ...(prim.shade ? { shade: prim.shade } : {}),
+      ...(prim.assemblyBounds ? { assemblyBounds: prim.assemblyBounds } : {}),
     }))
   }
   const geometry = geometryOf(node)
@@ -1127,20 +1217,21 @@ export function meshPrims(node: MeshLayoutNode): MeshPrim[] {
       positions: geometry.positions,
       normals: geometry.normals,
       indices: geometry.indices,
-      alpha: 255,
+      alpha: fillNone ? 0 : 255,
       doubleSided: node.mesh.type === 'extrude',
     },
   ]
 }
 
-/** 和绘制同一套：不写深度的表面不挡住后面的棱。 */
+/** 和绘制同一套：不写深度的表面不挡住后面的棱；fill="none" 虽不铺底色但仍写深度遮挡隐藏线。 */
 export function meshWritesDepth(node: MeshLayoutNode, opacity: number, primAlpha = 255): boolean {
   const glass = node.material?.kind === 'glass'
-  if (node.mesh.type === 'model') return glass && primAlpha < 255 ? false : primAlpha >= 255
   const clear = node.fill === 'none' || node.fill === 'transparent'
   const fillNone = clear && !glass
-  const a = fillNone || clear ? 0 : fillBytes(node.fill, opacity)[3]
-  return glass && a < 255 ? false : fillNone || a >= 255
+  if (fillNone) return true
+  if (node.mesh.type === 'model') return glass && primAlpha < 255 ? false : primAlpha >= 255
+  const a = clear ? 0 : fillBytes(node.fill, opacity)[3]
+  return glass && a < 255 ? false : a >= 255
 }
 
 function scaleVertexColors(colors: Float32Array): Float32Array {
@@ -1392,7 +1483,7 @@ function rasterize(
     stroked &&
     !layer.dof &&
     lookDrawsLines(layer.shading) &&
-    !batches.some((batch) => batch.lines && batch.lines.halo > 0)
+    !batches.some((batch) => batch.lines && (batch.lines.halo > 0 || batch.a === 0))
   if (useNativeAnalyticInk) {
     for (const batch of batches) {
       const st = batch.lines
@@ -1525,15 +1616,23 @@ function geomKey(positions: Float32Array, indices: Uint32Array): string {
   return `${positions.length}:${indices.length}:${hash >>> 0}`
 }
 
-export function meshEdges(positions: Float32Array, indices: Uint32Array): MeshEdge[] {
+export function meshEdges(positions: Float32Array, indices: Uint32Array, silhouetteOnly = false): MeshEdge[] {
   if (indices.length < 3) return NO_EDGES
-  const key = geomKey(positions, indices)
+  const baseKey = geomKey(positions, indices)
+  const key = silhouetteOnly ? `${baseKey}:sil` : baseKey
   const hit = edgeCache.get(key)
   if (hit) return hit
-  const edges = extractEdges(positions, indices)
-  if (edgeCache.size > 128) edgeCache.clear()
-  edgeCache.set(key, edges)
-  return edges
+  let edges = edgeCache.get(baseKey)
+  if (!edges) {
+    edges = extractEdges(positions, indices)
+    if (edgeCache.size > 192) edgeCache.clear()
+    edgeCache.set(baseKey, edges)
+  }
+  if (!silhouetteOnly) return edges
+  // B-Rep 独立裁剪面之间的接缝由 ceros.edges 精确绘制；三角网只保留同曲面内部两侧共边（n1 != null）且非硬折痕（!crease）的光滑曲面母线轮廓！
+  const sil = edges.filter((e) => e.n1 != null && !e.crease)
+  edgeCache.set(key, sil)
+  return sil
 }
 
 type PrimLineOverrides = {
@@ -1541,8 +1640,12 @@ type PrimLineOverrides = {
   scaleOverride?: number
   shape?: InferredPrimShape
   applyShape?: boolean
-  /** Ceros B-Rep 接管内部折棱后，三角网只保留外轮廓边（crease=false），彻底剔除曲面细分伪折痕。 */
+  /** Ceros B-Rep 接管内部折棱后，三角网只保留外轮廓与内圆孔母线（crease=false），彻底剔除曲面细分伪折痕并与 B-Rep 线宽墨色对齐。 */
   silhouetteOnly?: boolean
+  nurbsStyle?: {
+    visibleCss: string
+    hiddenCss: string | null
+  }
 }
 
 function meshLineFields(
@@ -1554,22 +1657,29 @@ function meshLineFields(
   shading?: string,
   primOverrides?: PrimLineOverrides,
 ): Pick<Batch, 'edges' | 'lines' | 'outline' | 'owner' | 'form' | 'axis'> {
-  const lines = lineStyleOf(
+  let lines = lineStyleOf(
     node,
     opacity,
     shading,
     primOverrides?.fillRgb,
     primOverrides?.scaleOverride,
   )
+  if (primOverrides?.silhouetteOnly && primOverrides.nurbsStyle && !node.strokeOff) {
+    const ns = primOverrides.nurbsStyle
+    const wantHid = ns.hiddenCss != null
+    lines = {
+      css: ns.visibleCss,
+      hiddenCss: node.hidden !== 'none' && lines?.hiddenCss ? lines.hiddenCss : ns.hiddenCss,
+      widths: [1.95, 1.3, wantHid ? 1.15 : 0],
+      halo: lines?.halo ?? 0,
+    }
+  }
   const inferred = primOverrides?.applyShape ? primOverrides.shape : undefined
   const outline = inferred ? inferred.outline : sphereOutlineOf(node)
   const form = inferred ? inferred.form : formOf(node)
   const axis = inferred?.axis
   if (!lines) return { edges: NO_EDGES, lines: null, outline, owner, form, ...(axis ? { axis } : {}) }
-  let edges = outline ? NO_EDGES : meshEdges(positions, indices)
-  if (primOverrides?.silhouetteOnly && edges.length > 0) {
-    edges = edges.map((e) => (e.crease ? { ...e, crease: false } : e))
-  }
+  const edges = outline ? NO_EDGES : meshEdges(positions, indices, Boolean(primOverrides?.silhouetteOnly))
   return {
     edges,
     lines,
@@ -1914,8 +2024,10 @@ function assignBevelRadii(batches: Batch[]): void {
   }
   const eligible = batches.filter(
     (batch) =>
+      batch.a > 0 &&
       batch.positions.length >= 9 &&
       batch.indices.length >= 3 &&
+      batch.indices.length <= 18000 &&
       (isMetalBevel(batch) || isGlossyDielectricBevel(batch)),
   )
   if (!eligible.length) return
@@ -2032,12 +2144,25 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
       const splitSubOwners = p1Enabled && !layer.dof
       const applyPrimShape = p1Enabled && (lookDrawsLines(layer.shading) || node.stroke !== 'none')
       const multiPartModel = modelPrims.length > 1
-      const hasExplicitFill = Boolean(node.attr?.fill && node.attr.fill.trim() !== '')
-      const hasCeros = modelPrims.some((p) => p.ceros != null || p.cerosScene != null)
-      const effectiveNurbs = resolveEffectiveNurbs(node, layer, hasCeros)
+      const modelClear = node.fill === 'none' || node.fill === 'transparent'
+      const modelFillNone = modelClear && node.material?.kind !== 'glass'
+      const hasExplicitFill = !modelClear && Boolean(node.attr?.fill && node.attr.fill.trim() !== '')
+      const hasCeros = modelPrims.some(
+        (p) =>
+          p.cerosScene != null ||
+          (p.ceros != null &&
+            (p.ceros.edges.length > 0 ||
+              p.ceros.uvCurves.length > 0 ||
+              p.ceros.controlCages.length > 0 ||
+              p.ceros.centerlines.length > 0)),
+      )
+      const effectiveNurbs = resolveEffectiveNurbs(node, layer, hasCeros, modelFillNone)
+      const strokeParsed = node.stroke !== 'none' ? fillBytes(node.stroke, 1) : null
+      const strokeRgb: [number, number, number] | undefined =
+        strokeParsed && strokeParsed[3] > 0 ? [strokeParsed[0], strokeParsed[1], strokeParsed[2]] : undefined
       const resolvedClip = effectiveClipSpec ? resolveModelClipPlane(effectiveClipSpec, modelPrims) : null
       const curvRange =
-        effectiveSurface?.kind === 'curvature' || effectiveSurface?.kind === 'gaussian'
+        !modelFillNone && (effectiveSurface?.kind === 'curvature' || effectiveSurface?.kind === 'gaussian')
           ? computeCurvatureRange(modelPrims.map((p) => p.curvatures))
           : { maxAbsH: 1, maxAbsK: 1 }
       let firstPrim = true
@@ -2141,6 +2266,7 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
               plane: resolvedClip,
               segments: clipped.cutSegments,
               color: baseRgba,
+              ...(modelFillNone ? { fillNone: true } : {}),
               toLayer: instance.toLayer,
               originX: o.x,
               originY: o.y,
@@ -2161,6 +2287,8 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
             owner: primOwner,
             baseRgba,
             opacity,
+            ...(modelFillNone ? { fillNone: true } : {}),
+            ...(strokeRgb ? { strokeRgb } : {}),
           })
         }
 
@@ -2189,64 +2317,111 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
             ? Math.min(1, Math.max(0.55, Math.sqrt(prim.shape.spanRadius / 90)))
             : undefined
 
-        const surfOverride = effectiveSurface
-          ? buildSurfaceOverride({
-              spec: effectiveSurface,
-              positions: paintedPos,
-              normals: paintedNor,
-              indices: paintedIdx,
-              curvatures: paintedCurv,
-              curvRange,
-              baseRgba,
-              toLayer: instance.toLayer,
-              originX: o.x,
-              originY: o.y,
-              layer,
-              perspective,
-              transformPoint,
-              transformNormal,
-            })
-          : null
+        const surfOverride =
+          effectiveSurface && !modelFillNone
+            ? buildSurfaceOverride({
+                spec: effectiveSurface,
+                positions: paintedPos,
+                normals: paintedNor,
+                indices: paintedIdx,
+                curvatures: paintedCurv,
+                curvRange,
+                baseRgba,
+                toLayer: instance.toLayer,
+                originX: o.x,
+                originY: o.y,
+                layer,
+                perspective,
+                transformPoint,
+                transformNormal,
+              })
+            : null
 
         const effectiveShading =
-          effectiveSurface?.kind === 'blueprint' || effectiveSurface?.kind === 'xray'
+          !modelFillNone && (effectiveSurface?.kind === 'blueprint' || effectiveSurface?.kind === 'xray')
             ? layer.shading ?? 'technical'
             : layer.shading
+
+        const isBrepSilhouette = Boolean(effectiveNurbs && prim.ceros && prim.ceros.edges.length > 0)
+        let nurbsStyle: PrimLineOverrides['nurbsStyle']
+        if (isBrepSilhouette && opacity > 0.01) {
+          const op = Math.min(1, Math.max(0, opacity))
+          const sKind = effectiveSurface?.kind
+          const lum = 0.299 * baseRgba[0] + 0.587 * baseRgba[1] + 0.114 * baseRgba[2]
+          const onZebra = sKind === 'zebra'
+          const onHeat = sKind === 'curvature' || sKind === 'gaussian' || sKind === 'overhang'
+          const darkPart = !onZebra && !onHeat && sKind !== 'blueprint' && lum < 82
+          const visibleCss = strokeRgb
+            ? `rgba(${strokeRgb[0]},${strokeRgb[1]},${strokeRgb[2]},${(0.94 * op).toFixed(3)})`
+            : modelFillNone
+              ? `rgba(37,99,235,${(0.92 * op).toFixed(3)})`
+              : onZebra
+                ? `rgba(14,165,233,${(0.92 * op).toFixed(3)})`
+                : darkPart
+                  ? `rgba(241,245,249,${(0.9 * op).toFixed(3)})`
+                  : `rgba(24,24,27,${(0.92 * op).toFixed(3)})`
+          const wantHiddenSil =
+            effectiveShading === 'technical' ||
+            sKind === 'xray' ||
+            sKind === 'blueprint' ||
+            modelFillNone
+          const hiddenCss = wantHiddenSil
+            ? strokeRgb
+              ? `rgba(${strokeRgb[0]},${strokeRgb[1]},${strokeRgb[2]},${((modelFillNone ? 0.54 : 0.34) * op).toFixed(3)})`
+              : modelFillNone
+                ? `rgba(56,189,248,${(0.54 * op).toFixed(3)})`
+                : darkPart
+                  ? `rgba(148,163,184,${(0.28 * op).toFixed(3)})`
+                  : `rgba(100,116,139,${(0.42 * op).toFixed(3)})`
+            : null
+          nurbsStyle = { visibleCss, hiddenCss }
+        }
 
         batches.push({
           positions: paintedPos,
           normals: paintedNor,
-          uvs: surfOverride?.uvs ?? paintedUvs ?? null,
+          uvs: modelFillNone ? null : (surfOverride?.uvs ?? paintedUvs ?? null),
           indices: paintedIdx,
-          r: surfOverride ? surfOverride.r : prim.color[0],
-          g: surfOverride ? surfOverride.g : prim.color[1],
-          b: surfOverride ? surfOverride.b : prim.color[2],
-          a: surfOverride ? surfOverride.a : baseAlpha,
+          r: modelFillNone ? 0 : (surfOverride ? surfOverride.r : prim.color[0]),
+          g: modelFillNone ? 0 : (surfOverride ? surfOverride.g : prim.color[1]),
+          b: modelFillNone ? 0 : (surfOverride ? surfOverride.b : prim.color[2]),
+          a: modelFillNone ? 0 : (surfOverride ? surfOverride.a : baseAlpha),
           doubleSided: resolvedClip || effectiveSurface?.kind === 'xray' ? true : prim.doubleSided,
-          shaded: surfOverride ? surfOverride.shaded : true,
-          depthWrite: surfOverride ? surfOverride.depthWrite : glass && prim.color[3] < 255 ? false : prim.color[3] >= 255,
-          castShadow: surfOverride ? surfOverride.castShadow && node.castShadow !== false : node.castShadow !== false,
+          shaded: modelFillNone ? false : (surfOverride ? surfOverride.shaded : true),
+          depthWrite: modelFillNone
+            ? true
+            : surfOverride
+              ? surfOverride.depthWrite
+              : glass && prim.color[3] < 255
+                ? false
+                : prim.color[3] >= 255,
+          castShadow: modelFillNone
+            ? false
+            : surfOverride
+              ? surfOverride.castShadow && node.castShadow !== false
+              : node.castShadow !== false,
           receiveShadow: false,
-          material: surfOverride ? surfOverride.material : defaultMat,
-          roughness: surfOverride ? surfOverride.roughness : defaultRoughness,
-          ...(surfOverride ? {} : scalars),
-          texture: surfOverride?.texture ?? null,
-          tw: surfOverride?.tw ?? 0,
-          th: surfOverride?.th ?? 0,
-          albedoMap: surfOverride ? surfOverride.albedoMap : prim.map,
-          colors: surfOverride ? undefined : paintedColors,
-          emissiveR: surfOverride ? 0 : glow ? glow[0] : prim.emissive ? byte(prim.emissive[0] * 255) : 0,
-          emissiveG: surfOverride ? 0 : glow ? glow[1] : prim.emissive ? byte(prim.emissive[1] * 255) : 0,
-          emissiveB: surfOverride ? 0 : glow ? glow[2] : prim.emissive ? byte(prim.emissive[2] * 255) : 0,
+          material: modelFillNone ? 'lambert' : (surfOverride ? surfOverride.material : defaultMat),
+          roughness: modelFillNone ? 1 : (surfOverride ? surfOverride.roughness : defaultRoughness),
+          ...(modelFillNone || surfOverride ? {} : scalars),
+          texture: modelFillNone ? null : (surfOverride?.texture ?? null),
+          tw: modelFillNone ? 0 : (surfOverride?.tw ?? 0),
+          th: modelFillNone ? 0 : (surfOverride?.th ?? 0),
+          albedoMap: modelFillNone ? undefined : (surfOverride ? surfOverride.albedoMap : prim.map),
+          colors: modelFillNone || surfOverride ? undefined : paintedColors,
+          emissiveR: modelFillNone || surfOverride ? 0 : glow ? glow[0] : prim.emissive ? byte(prim.emissive[0] * 255) : 0,
+          emissiveG: modelFillNone || surfOverride ? 0 : glow ? glow[1] : prim.emissive ? byte(prim.emissive[1] * 255) : 0,
+          emissiveB: modelFillNone || surfOverride ? 0 : glow ? glow[2] : prim.emissive ? byte(prim.emissive[2] * 255) : 0,
           toLayer: instance.toLayer,
           originX: o.x,
           originY: o.y,
           ...meshLineFields(node, opacity, paintedPos, paintedIdx, primOwner, effectiveShading, {
             fillRgb: creaseFillRgb,
             scaleOverride,
-            shape: resolvedClip ? undefined : prim.shape,
-            applyShape: applyPrimShape && !resolvedClip,
-            silhouetteOnly: Boolean(effectiveNurbs && prim.ceros),
+            shape: isBrepSilhouette || resolvedClip ? undefined : prim.shape,
+            applyShape: applyPrimShape && !resolvedClip && !isBrepSilhouette,
+            silhouetteOnly: isBrepSilhouette,
+            ...(nurbsStyle ? { nurbsStyle } : {}),
           }),
         })
       }
@@ -2347,6 +2522,15 @@ export function renderMeshSoftware(input: SoftwareMeshInput): MeshFrame {
     const ownerId = nextOwner++
     batch.owner = plane.node.sharp ? -(ownerId + 1) : ownerId
     batches.push(batch)
+  }
+  if (
+    grounds.length === 0 &&
+    planes.length === 0 &&
+    nurbsJobs.length === 0 &&
+    sectionCaps.length === 0 &&
+    batches.every((b) => b.a === 0 && !b.lines && !b.segmentIndices && !b.pointIndices)
+  ) {
+    return emptyMeshFrame()
   }
   /* 打磨机：给光面金属定一个世界半径，内核按射线探测把棱法线转成圆弧。
    * 几何倒角那条路已经从 buildExtrudeMesh 撤掉，这里不动任何顶点。 */

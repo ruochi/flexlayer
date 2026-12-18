@@ -260,8 +260,38 @@ export function packPaintTree(doc: LayerDocument, options: PackOptions): PackedP
         if (node.maskInvert) out.maskInvert = true
         if (node.mask?.length) out.mask = node.mask.map((child) => packNode(child, true))
         if (!skipMesh && options.native.render && (ownsMeshScene(node) || node.dof)) {
-          const clip = meshVisibleRect(doc.width, doc.height, doc.root, node)
-          const frame = renderMeshLayer(node, options.scale, rasterPlane, { samples: options.meshSamples, clip, cacheBytes: options.meshCache })
+          let clip = meshVisibleRect(doc.width, doc.height, doc.root, node)
+          if (!node.maskInvert && node.mask && node.mask.length > 0 && !node.mask.some((m) => m.maskOp === 'subtract')) {
+            let mx0 = Infinity
+            let my0 = Infinity
+            let mx1 = -Infinity
+            let my1 = -Infinity
+            let simpleBounds = true
+            for (const m of node.mask) {
+              if (m.rotate || m.rotateX || m.rotateY || (m.scaleX != null && m.scaleX !== 1) || (m.scaleY != null && m.scaleY !== 1)) {
+                simpleBounds = false
+                break
+              }
+              if (m.width > 0 && m.height > 0) {
+                mx0 = Math.min(mx0, m.x)
+                my0 = Math.min(my0, m.y)
+                mx1 = Math.max(mx1, m.x + m.width)
+                my1 = Math.max(my1, m.y + m.height)
+              }
+            }
+            if (simpleBounds && Number.isFinite(mx0)) {
+              const pad = Math.max(4, Math.ceil((node.maskFeather ?? 0) * 2 + 4))
+              const ix0 = Math.max(clip.x, Math.floor(mx0 - pad))
+              const iy0 = Math.max(clip.y, Math.floor(my0 - pad))
+              const ix1 = Math.min(clip.x + clip.width, Math.ceil(mx1 + pad))
+              const iy1 = Math.min(clip.y + clip.height, Math.ceil(my1 + pad))
+              clip = { x: ix0, y: iy0, width: Math.max(0, ix1 - ix0), height: Math.max(0, iy1 - iy0) }
+            }
+          }
+          const frame =
+            clip.width > 0 && clip.height > 0
+              ? renderMeshLayer(node, options.scale, rasterPlane, { samples: options.meshSamples, clip, cacheBytes: options.meshCache })
+              : null
           if (frame && frame.width > 0 && frame.height > 0) {
             out.meshFrame = {
               rasterId: takeRaster(frame.canvas),

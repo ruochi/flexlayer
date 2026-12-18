@@ -1,4 +1,4 @@
-import type { Canvas, CanvasRenderingContext2D } from '@napi-rs/canvas'
+import { createCanvas, type Canvas, type CanvasRenderingContext2D, type SKRSContext2D } from '@napi-rs/canvas'
 import type { CerosAnchor3D, CerosCenterline3D, CerosEdge3D, CerosMeshExtras, CerosSceneExtras } from './glb.js'
 import { behindCamera, project, type Perspective } from './perspective.js'
 import type {
@@ -108,7 +108,7 @@ export function parseNurbsOverlay(
         cage: false,
         centerlines: true,
         curves: true,
-        lint: true,
+        lint: false,
         grow,
       },
     }
@@ -132,13 +132,13 @@ export function parseNurbsOverlay(
       },
     }
   }
-  // 缺省保持精确 B-Rep 相切缝线、中心线、构造线与缺陷检测开启，写 uv / cage 在此基础上叠加
+  // 缺省保持精确 B-Rep 相切缝线、中心线与构造线开启；拓扑/间隙缺陷诊断仅在显式写 lint 或 all 时开启，避免常规装配间隙画橙圈
   let seams = true
   let uv = false
   let cage = false
   let centerlines = true
   let curves = true
-  let lint = true
+  let lint = false
   for (const tok of tokens) {
     if (tok === 'all' || tok === 'full') {
       seams = true
@@ -201,15 +201,16 @@ export function resolveEffectiveNurbs(
   node: MeshLayoutNode,
   layer: LayerLayoutNode,
   hasCeros: boolean,
+  fillNone = false,
 ): NurbsOverlaySpec | null {
   const explicit = node.nurbs ?? layer.nurbs
   if (explicit) return explicit.enabled ? explicit : null
-  // 在技术工程图模式（shading="technical"）或 CAD 检测材质下，若模型携带 Ceros B-Rep 数据则自动启用精确工程线框
+  // 在技术工程图模式（shading="technical"）、无填充线框（fill="none"）或 CAD 检测材质下，若模型携带 Ceros B-Rep 数据则自动启用精确工程线框
   const surface = node.surface ?? layer.surface
   if (
     hasCeros &&
     !node.strokeOff &&
-    (layer.shading === 'technical' || surface?.kind === 'blueprint' || surface?.kind === 'xray')
+    (fillNone || layer.shading === 'technical' || surface?.kind === 'blueprint' || surface?.kind === 'xray')
   ) {
     return {
       enabled: true,
@@ -218,11 +219,65 @@ export function resolveEffectiveNurbs(
       cage: false,
       centerlines: true,
       curves: true,
-      lint: true,
+      lint: false,
       grow: 1,
     }
   }
   return null
+}
+
+export type ParsedPartSelector = {
+  exclude: boolean
+  tokens: string[]
+}
+
+export function parsePartSelector(raw: string | undefined): ParsedPartSelector | null {
+  if (!raw) return null
+  let body = raw.trim()
+  if (!body) return null
+  let exclude = false
+  if (body.startsWith('!')) {
+    exclude = true
+    body = body.slice(1).trim()
+  }
+  const tokens = body
+    .split(',')
+    .map((t) => t.trim().replace(/^!/, '').trim().toLowerCase())
+    .filter(Boolean)
+  if (tokens.length === 0) return null
+  return { exclude, tokens }
+}
+
+export function primMatchesTokens(
+  ceros: CerosMeshExtras | undefined,
+  partName: string | undefined,
+  tokens: readonly string[],
+): boolean {
+  const candidates = [
+    ceros?.name,
+    ceros?.objectId,
+    ceros?.layer,
+    ceros?.partRole,
+    partName,
+  ]
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    .map((s) => s.trim().toLowerCase())
+  if (candidates.length === 0) return false
+  for (const tok of tokens) {
+    for (const cand of candidates) {
+      if (cand === tok || cand.includes(tok)) return true
+    }
+  }
+  return false
+}
+
+export function matchesPartSelector(
+  ceros: CerosMeshExtras | undefined,
+  partName: string | undefined,
+  selector: ParsedPartSelector,
+): boolean {
+  const hit = primMatchesTokens(ceros, partName, selector.tokens)
+  return selector.exclude ? !hit : hit
 }
 
 export function parseClipPlane(raw: string | undefined): { value?: ClipPlaneSpec; error?: string } {
@@ -347,6 +402,15 @@ export function scaleCerosMeshExtras(
 ): CerosMeshExtras {
   return {
     ...ceros,
+    ...(ceros.explodeOffset
+      ? {
+          explodeOffset: [
+            ceros.explodeOffset[0] * s,
+            ceros.explodeOffset[1] * s,
+            ceros.explodeOffset[2] * s,
+          ] as [number, number, number],
+        }
+      : {}),
     edges: ceros.edges.map((e) => ({
       ...e,
       pts: scaleFlatPts(e.pts, cx, cy, cz, s, shiftX, shiftY),
@@ -877,15 +941,25 @@ export type SectionCapGroup = {
   plane: ResolvedClipPlane
   segments: CutSegment3D[]
   color: [number, number, number, number]
+  fillNone?: boolean
   toLayer: Mat4
   originX: number
   originY: number
   owner: number
 }
 
+export type AssemblyBounds3D = {
+  minX: number
+  minY: number
+  minZ: number
+  maxX: number
+  maxY: number
+  maxZ: number
+}
+
 export function resolveModelClipPlane(
   spec: ClipPlaneSpec,
-  prims: ReadonlyArray<{ positions: Float32Array }>,
+  prims: ReadonlyArray<{ positions: Float32Array; assemblyBounds?: AssemblyBounds3D }>,
 ): ResolvedClipPlane | null {
   const len = Math.hypot(spec.nx, spec.ny, spec.nz)
   if (!(len > 1e-6)) return null
@@ -894,16 +968,26 @@ export function resolveModelClipPlane(
   const nz = spec.nz / len
   let minX = Infinity, minY = Infinity, minZ = Infinity
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
-  for (const prim of prims) {
-    const pos = prim.positions
-    for (let i = 0; i + 2 < pos.length; i += 3) {
-      const x = pos[i]!, y = pos[i + 1]!, z = pos[i + 2]!
-      if (x < minX) minX = x
-      if (y < minY) minY = y
-      if (z < minZ) minZ = z
-      if (x > maxX) maxX = x
-      if (y > maxY) maxY = y
-      if (z > maxZ) maxZ = z
+  const shared = prims[0]?.assemblyBounds
+  if (shared && Number.isFinite(shared.minX)) {
+    minX = shared.minX
+    minY = shared.minY
+    minZ = shared.minZ
+    maxX = shared.maxX
+    maxY = shared.maxY
+    maxZ = shared.maxZ
+  } else {
+    for (const prim of prims) {
+      const pos = prim.positions
+      for (let i = 0; i + 2 < pos.length; i += 3) {
+        const x = pos[i]!, y = pos[i + 1]!, z = pos[i + 2]!
+        if (x < minX) minX = x
+        if (y < minY) minY = y
+        if (z < minZ) minZ = z
+        if (x > maxX) maxX = x
+        if (y > maxY) maxY = y
+        if (z > maxZ) maxZ = z
+      }
     }
   }
   if (!Number.isFinite(minX)) return null
@@ -1230,6 +1314,8 @@ export type NurbsDrawJob = {
   owner: number
   baseRgba: [number, number, number, number]
   opacity: number
+  fillNone?: boolean
+  strokeRgb?: [number, number, number]
 }
 
 export type HiDepthContext = {
@@ -1296,7 +1382,7 @@ export function isCameraPointVisible(
       const stored = hctx.depth[idx]!
       if (stored < -1e20) return true
       const own = hctx.owners[idx]!
-      const tol = selfOwner !== 0 && own === selfOwner ? bias * 1.65 : bias * 0.75
+      const tol = selfOwner !== 0 && own === selfOwner ? bias * 1.15 : bias * 0.8
       if (z >= stored - tol) return true
     }
   }
@@ -1349,8 +1435,19 @@ function splitCameraPolylineByDepth(
       flush()
       continue
     }
+    const cw = hctx.canvas.width
+    const ch = hctx.canvas.height
+    if (
+      (pa.cx < -16 && pb.cx < -16) ||
+      (pa.cx > cw + 16 && pb.cx > cw + 16) ||
+      (pa.cy < -16 && pb.cy < -16) ||
+      (pa.cy > ch + 16 && pb.cy > ch + 16)
+    ) {
+      flush()
+      continue
+    }
     const screenDist = Math.hypot(pb.cx - pa.cx, pb.cy - pa.cy)
-    const steps = Math.min(48, Math.max(1, Math.ceil(screenDist / 4.5)))
+    const steps = Math.min(32, Math.max(1, Math.ceil(screenDist / 6)))
     for (let s = 0; s < steps; s++) {
       const t0 = s / steps
       const t1 = (s + 1) / steps
@@ -1396,21 +1493,27 @@ function strokeRuns(
     cap?: 'butt' | 'round' | 'square'
   },
 ) {
-  for (const run of runs) {
-    if (run.points.length < 2) continue
-    const css = run.visible ? opts.visibleCss : opts.hiddenCss
-    const w = run.visible ? opts.visibleWidth : (opts.hiddenWidth ?? 0)
+  for (const visPass of [false, true]) {
+    const css = visPass ? opts.visibleCss : opts.hiddenCss
+    const w = visPass ? opts.visibleWidth : (opts.hiddenWidth ?? 0)
     if (!css || !(w > 0)) continue
-    const dash = run.visible ? (opts.visibleDash ?? []) : (opts.hiddenDash ?? [6 * opts.scale, 4 * opts.scale])
+    const dash = visPass ? (opts.visibleDash ?? []) : (opts.hiddenDash ?? [6 * opts.scale, 4 * opts.scale])
+    let count = 0
     ctx.beginPath()
-    ctx.moveTo(run.points[0]!.x, run.points[0]!.y)
-    for (let i = 1; i < run.points.length; i++) ctx.lineTo(run.points[i]!.x, run.points[i]!.y)
-    ctx.setLineDash(dash)
-    ctx.lineCap = opts.cap ?? (dash.length ? 'butt' : 'round')
-    ctx.lineJoin = 'round'
-    ctx.lineWidth = w * opts.scale
-    ctx.strokeStyle = css
-    ctx.stroke()
+    for (const run of runs) {
+      if (run.visible !== visPass || run.points.length < 2) continue
+      ctx.moveTo(run.points[0]!.x, run.points[0]!.y)
+      for (let i = 1; i < run.points.length; i++) ctx.lineTo(run.points[i]!.x, run.points[i]!.y)
+      count++
+    }
+    if (count > 0) {
+      ctx.setLineDash(dash)
+      ctx.lineCap = opts.cap ?? (dash.length ? 'butt' : 'round')
+      ctx.lineJoin = 'round'
+      ctx.lineWidth = w * opts.scale
+      ctx.strokeStyle = css
+      ctx.stroke()
+    }
   }
   ctx.setLineDash([])
 }
@@ -1562,53 +1665,140 @@ export function paintSectionCaps(
       }
 
       if (screenLoops.length > 0 && Number.isFinite(minX)) {
-        ctx.save()
-        ctx.beginPath()
-        for (const spts of screenLoops) {
-          ctx.moveTo(spts[0]!.x, spts[0]!.y)
-          for (let i = 1; i < spts.length; i++) ctx.lineTo(spts[i]!.x, spts[i]!.y)
-          ctx.closePath()
-        }
-        // 半实心金属端面底色（even-odd 自动把圆管内腔镂空！）
-        const baseFill = `rgba(${Math.min(255, Math.round(r * 0.42 + 138))},${Math.min(255, Math.round(g * 0.42 + 136))},${Math.min(255, Math.round(b * 0.42 + 132))},${(0.88 * alpha).toFixed(3)})`
-        ctx.fillStyle = baseFill
-        ctx.fill('evenodd')
+        const bx0 = Math.max(0, Math.floor(minX - 2))
+        const by0 = Math.max(0, Math.floor(minY - 2))
+        const bx1 = Math.min(hctx.canvas.width, Math.ceil(maxX + 2))
+        const by1 = Math.min(hctx.canvas.height, Math.ceil(maxY + 2))
+        const bw = bx1 - bx0
+        const bh = by1 - by0
+        if (bw > 0 && bh > 0) {
+          const patch = createCanvas(bw, bh)
+          const pctx = patch.getContext('2d')
+          pctx.save()
+          pctx.translate(-bx0, -by0)
+          pctx.beginPath()
+          for (const spts of screenLoops) {
+            pctx.moveTo(spts[0]!.x, spts[0]!.y)
+            for (let i = 1; i < spts.length; i++) pctx.lineTo(spts[i]!.x, spts[i]!.y)
+            pctx.closePath()
+          }
+          // 半实心金属端面底色（even-odd 自动把圆管内腔镂空！无填充线框模式则保持完全透明不铺底）
+          if (!group.fillNone) {
+            const baseFill = `rgba(${Math.min(255, Math.round(r * 0.42 + 138))},${Math.min(255, Math.round(g * 0.42 + 136))},${Math.min(255, Math.round(b * 0.42 + 132))},${(0.88 * alpha).toFixed(3)})`
+            pctx.fillStyle = baseFill
+            pctx.fill('evenodd')
+          }
 
-        if (group.plane.hatch) {
-          ctx.clip('evenodd')
-          const span = Math.max(maxX - minX, maxY - minY) + 32 * scale
-          const step = Math.max(5.5 * scale, 7 * scale)
-          // 相邻零件交替 45° / 135° 斜线（机械制图装配剖面标准！）
-          const flip = groupIdx % 2 === 1
-          ctx.beginPath()
-          for (let d = -span; d <= span * 2; d += step) {
-            if (!flip) {
-              ctx.moveTo(minX + d, minY - 8 * scale)
-              ctx.lineTo(minX + d - span, minY + span + 8 * scale)
-            } else {
-              ctx.moveTo(minX + d - span, minY - 8 * scale)
-              ctx.lineTo(minX + d, minY + span + 8 * scale)
+          if (group.plane.hatch) {
+            pctx.clip('evenodd')
+            const span = Math.max(maxX - minX, maxY - minY) + 32 * scale
+            const step = Math.max(5.5 * scale, 7 * scale)
+            // 相邻零件交替 45° / 135° 斜线（机械制图装配剖面标准！）
+            const flip = groupIdx % 2 === 1
+            pctx.beginPath()
+            for (let d = -span; d <= span * 2; d += step) {
+              if (!flip) {
+                pctx.moveTo(minX + d, minY - 8 * scale)
+                pctx.lineTo(minX + d - span, minY + span + 8 * scale)
+              } else {
+                pctx.moveTo(minX + d - span, minY - 8 * scale)
+                pctx.lineTo(minX + d, minY + span + 8 * scale)
+              }
+            }
+            pctx.lineWidth = 1.15 * scale
+            pctx.strokeStyle = `rgba(28,35,49,${(0.76 * alpha).toFixed(3)})`
+            pctx.stroke()
+          }
+          pctx.restore()
+
+          // 对剖面封口逐像素按 4× SSAA Z-Buffer 做精确深度遮挡裁剪，确保同镜头内未剖切的内部零件（如 #!housing 芯轴）正常穿出剖切面而不被二维封口盖住
+          const c0 = hctx.transformPoint(
+            group.toLayer,
+            group.originX,
+            group.originY,
+            group.plane.nx * group.plane.planeD,
+            group.plane.ny * group.plane.planeD,
+            group.plane.nz * group.plane.planeD,
+          )
+          const nc = hctx.transformNormal(group.toLayer, group.plane.nx, group.plane.ny, group.plane.nz)
+          const dCam = nc.x * c0.x + nc.y * c0.y + nc.z * c0.z
+          const px = hctx.layer.width / 2 + (hctx.layer.vanishX ?? 0)
+          const py = hctx.layer.height / 2 + (hctx.layer.vanishY ?? 0)
+          const scaleX = hctx.canvas.width / Math.max(hctx.viewW, 1e-3)
+          const scaleY = hctx.canvas.height / Math.max(hctx.viewH, 1e-3)
+          const mapX = hctx.pw / Math.max(1, hctx.canvas.width)
+          const mapY = hctx.ph / Math.max(1, hctx.canvas.height)
+          const parallel = hctx.perspective === 'parallel'
+          const focal = typeof hctx.perspective === 'number' ? hctx.perspective : 0
+          const baseDot = parallel ? 0 : nc.x * px + nc.y * py + nc.z * focal
+
+          const img = pctx.getImageData(0, 0, bw, bh)
+          const data = img.data
+          for (let ly = 0; ly < bh; ly++) {
+            const gy = by0 + ly
+            const qy = hctx.originY + (gy + 0.5) / scaleY
+            const hy0 = Math.max(0, Math.floor(gy * mapY))
+            const hy1 = Math.min(hctx.ph, Math.max(hy0 + 1, Math.ceil((gy + 1) * mapY)))
+            for (let lx = 0; lx < bw; lx++) {
+              const off = (ly * bw + lx) * 4
+              const a0 = data[off + 3]!
+              if (a0 === 0) continue
+              const gx = bx0 + lx
+              const qx = hctx.originX + (gx + 0.5) / scaleX
+              let zc: number | null = null
+              if (parallel) {
+                if (Math.abs(nc.z) > 1e-5) {
+                  zc = c0.z - (nc.x * (qx - c0.x) + nc.y * (qy - c0.y)) / nc.z
+                }
+              } else {
+                const rayDot = nc.x * (qx - px) + nc.y * (qy - py) - nc.z * focal
+                if (Math.abs(rayDot) > 1e-5) {
+                  const w = (dCam - baseDot) / rayDot
+                  zc = focal * (1 - w)
+                }
+              }
+              if (zc === null) continue
+              const hx0 = Math.max(0, Math.floor(gx * mapX))
+              const hx1 = Math.min(hctx.pw, Math.max(hx0 + 1, Math.ceil((gx + 1) * mapX)))
+              let vis = 0
+              let total = 0
+              for (let hy = hy0; hy < hy1; hy++) {
+                const row = hy * hctx.pw
+                for (let hx = hx0; hx < hx1; hx++) {
+                  total++
+                  const idx = row + hx
+                  const stored = hctx.depth[idx]!
+                  if (stored < -1e20) {
+                    vis++
+                    continue
+                  }
+                  const own = hctx.owners[idx]!
+                  const tol = group.owner !== 0 && own === group.owner ? 3.5 : 1.5
+                  if (zc >= stored - tol) vis++
+                }
+              }
+              if (vis === 0) data[off + 3] = 0
+              else if (vis < total) data[off + 3] = Math.round((a0 * vis) / total)
             }
           }
-          ctx.lineWidth = 1.15 * scale
-          ctx.strokeStyle = `rgba(28,35,49,${(0.76 * alpha).toFixed(3)})`
-          ctx.stroke()
+          pctx.putImageData(img, 0, 0)
+          ;(ctx as SKRSContext2D).drawImage(patch, bx0, by0)
         }
-        ctx.restore()
       }
     }
 
-    // 无论是否完全闭合，都用 4× SSAA 深度测试描一遍清晰的剖切口实线边界
+    // 无论是否完全闭合，都用深度测试描一遍清晰的剖切口实线边界（放宽自身零件深度容差避免掠射转角断线）
+    const capBorderRuns: ScreenRun[] = []
     for (const seg of group.segments) {
       const ca = hctx.transformPoint(group.toLayer, group.originX, group.originY, seg.ax, seg.ay, seg.az)
       const cb = hctx.transformPoint(group.toLayer, group.originX, group.originY, seg.bx, seg.by, seg.bz)
-      const runs = splitCameraPolylineByDepth([ca, cb], hctx, group.owner, 3.0, false)
-      strokeRuns(ctx, runs, {
-        visibleCss: `rgba(185,28,28,${(0.95 * alpha).toFixed(3)})`,
-        visibleWidth: 2.25,
-        scale,
-      })
+      capBorderRuns.push(...splitCameraPolylineByDepth([ca, cb], hctx, group.owner, 6.5, false))
     }
+    strokeRuns(ctx, capBorderRuns, {
+      visibleCss: `rgba(185,28,28,${(0.95 * alpha).toFixed(3)})`,
+      visibleWidth: 2.25,
+      scale,
+    })
   })
 }
 
@@ -1652,14 +1842,22 @@ export function paintNurbsOverlays(
     const onHeat = surfaceKind === 'curvature' || surfaceKind === 'gaussian' || surfaceKind === 'overhang'
     const darkPart = !onZebra && !onHeat && surfaceKind !== 'blueprint' && lum < 82
 
-    const sharpCss = onZebra
-      ? `rgba(220,38,38,${(0.92 * op).toFixed(3)})`
-      : darkPart
-        ? `rgba(241,245,249,${(0.9 * op).toFixed(3)})`
-        : `rgba(24,24,27,${(0.92 * op).toFixed(3)})`
-    const hiddenCss = darkPart
-      ? `rgba(148,163,184,${(0.45 * op).toFixed(3)})`
-      : `rgba(120,113,108,${(0.5 * op).toFixed(3)})`
+    const sharpCss = job.strokeRgb
+      ? `rgba(${job.strokeRgb[0]},${job.strokeRgb[1]},${job.strokeRgb[2]},${(0.94 * op).toFixed(3)})`
+      : job.fillNone
+        ? `rgba(37,99,235,${(0.92 * op).toFixed(3)})`
+        : onZebra
+          ? `rgba(14,165,233,${(0.92 * op).toFixed(3)})`
+          : darkPart
+            ? `rgba(241,245,249,${(0.9 * op).toFixed(3)})`
+            : `rgba(24,24,27,${(0.92 * op).toFixed(3)})`
+    const hiddenCss = job.strokeRgb
+      ? `rgba(${job.strokeRgb[0]},${job.strokeRgb[1]},${job.strokeRgb[2]},${((job.fillNone ? 0.54 : 0.34) * op).toFixed(3)})`
+      : job.fillNone
+        ? `rgba(56,189,248,${(0.54 * op).toFixed(3)})`
+        : darkPart
+          ? `rgba(148,163,184,${(0.28 * op).toFixed(3)})`
+          : `rgba(100,116,139,${(0.42 * op).toFixed(3)})`
     const seamCss = onZebra
       ? `rgba(37,99,235,${(0.92 * op).toFixed(3)})`
       : onHeat
@@ -1674,20 +1872,28 @@ export function paintNurbsOverlays(
         : `rgba(30,64,175,${(0.46 * op).toFixed(3)})`
 
     if (ceros) {
-      // 1) 修剪 NURBS (u, v) 等参流线（底层细线）
+      // 1) 修剪 NURBS (u, v) 等参流线（底层细线，按单次复合路径批量描边）
       if (nurbs.uv && ceros.uvCurves.length > 0) {
+        const uvRuns: ScreenRun[] = []
         for (const poly of preparePolylines(ceros.uvCurves, job, true)) {
-          const runs = splitCameraPolylineByDepth(toCameraPts(poly, job), hctx, job.owner, 2.8, false)
-          strokeRuns(ctx, runs, {
-            visibleCss: uvCss,
-            visibleWidth: 0.95,
-            scale,
-          })
+          uvRuns.push(...splitCameraPolylineByDepth(toCameraPts(poly, job), hctx, job.owner, 1.4, false))
         }
+        strokeRuns(ctx, uvRuns, {
+          visibleCss: uvCss,
+          visibleWidth: 0.95,
+          scale,
+        })
       }
 
-      // 2) B-Rep 精确拓扑边（G0 锐边、G1/G2 相切圆角/放样过渡边、闭合周期接缝、NAKED 裸边）
-      const wantHidden = hctx.layer.shading === 'technical' || surfaceKind === 'xray' || surfaceKind === 'blueprint'
+      // 2) B-Rep 精确拓扑边（G0 锐边、G1/G2 相切圆角/放样过渡边、闭合周期接缝、NAKED 裸边，按角色批量描边）
+      const wantHidden =
+        hctx.layer.shading === 'technical' ||
+        surfaceKind === 'xray' ||
+        surfaceKind === 'blueprint' ||
+        job.fillNone === true
+      const lintRuns: ScreenRun[] = []
+      const sharpRuns: ScreenRun[] = []
+      const seamRuns: ScreenRun[] = []
       for (const edge of ceros.edges) {
         if (edge.role === 'seam' && !nurbs.uv) continue
         if (edge.role === 'tangent' && !nurbs.seams) continue
@@ -1700,69 +1906,75 @@ export function paintNurbsOverlays(
             toCameraPts(poly, job),
             hctx,
             job.owner,
-            isLint ? 3.5 : 2.8,
+            isLint ? 2.8 : 1.4,
             wantHidden && isSharp,
           )
-          if (isLint) {
-            strokeRuns(ctx, runs, {
-              visibleCss: `rgba(236,72,153,${(0.98 * op).toFixed(3)})`,
-              visibleWidth: 3.1,
-              scale,
-            })
-          } else if (isSharp) {
-            strokeRuns(ctx, runs, {
-              visibleCss: sharpCss,
-              visibleWidth: 1.95,
-              hiddenCss: wantHidden ? hiddenCss : undefined,
-              hiddenWidth: wantHidden ? 1.15 : 0,
-              scale,
-            })
-          } else {
-            // G1/G2 相切过渡缝线（圆角起止边界、扫掠段拼接缝）
-            strokeRuns(ctx, runs, {
-              visibleCss: seamCss,
-              visibleWidth: 1.2,
-              scale,
-            })
-          }
+          if (isLint) lintRuns.push(...runs)
+          else if (isSharp) sharpRuns.push(...runs)
+          else seamRuns.push(...runs)
         }
+      }
+      if (seamRuns.length > 0) {
+        strokeRuns(ctx, seamRuns, {
+          visibleCss: seamCss,
+          visibleWidth: 1.2,
+          scale,
+        })
+      }
+      if (sharpRuns.length > 0) {
+        strokeRuns(ctx, sharpRuns, {
+          visibleCss: sharpCss,
+          visibleWidth: 1.95,
+          hiddenCss: wantHidden ? hiddenCss : undefined,
+          hiddenWidth: wantHidden ? 1.15 : 0,
+          scale,
+        })
+      }
+      if (lintRuns.length > 0) {
+        strokeRuns(ctx, lintRuns, {
+          visibleCss: `rgba(236,72,153,${(0.98 * op).toFixed(3)})`,
+          visibleWidth: 3.1,
+          scale,
+        })
       }
 
       // 3) 孔与回转管口三维轴心线（ISO 10-3-2-3 点划线）
       if (nurbs.centerlines && ceros.centerlines.length > 0) {
+        const centerRuns: ScreenRun[] = []
         for (const cl of ceros.centerlines) {
           const raw = Float32Array.from([cl.a[0], cl.a[1], cl.a[2], cl.b[0], cl.b[1], cl.b[2]])
           for (const poly of preparePolylines([raw], job, false)) {
-            const runs = splitCameraPolylineByDepth(toCameraPts(poly, job), hctx, job.owner, 3.0, true)
-            strokeRuns(ctx, runs, {
-              visibleCss: `rgba(15,118,110,${(0.88 * op).toFixed(3)})`,
-              visibleWidth: 1.25,
-              visibleDash: [10 * scale, 3 * scale, 2.2 * scale, 3 * scale],
-              hiddenCss: `rgba(15,118,110,${(0.52 * op).toFixed(3)})`,
-              hiddenWidth: 1.05,
-              hiddenDash: [10 * scale, 3 * scale, 2.2 * scale, 3 * scale],
-              scale,
-              cap: 'butt',
-            })
+            centerRuns.push(...splitCameraPolylineByDepth(toCameraPts(poly, job), hctx, job.owner, 3.0, true))
           }
         }
+        strokeRuns(ctx, centerRuns, {
+          visibleCss: `rgba(15,118,110,${(0.88 * op).toFixed(3)})`,
+          visibleWidth: 1.25,
+          visibleDash: [10 * scale, 3 * scale, 2.2 * scale, 3 * scale],
+          hiddenCss: `rgba(15,118,110,${(0.52 * op).toFixed(3)})`,
+          hiddenWidth: 1.05,
+          hiddenDash: [10 * scale, 3 * scale, 2.2 * scale, 3 * scale],
+          scale,
+          cap: 'butt',
+        })
       }
 
       // 4) NURBS 控制多边形笼网 + 有理权重控制点（w ≠ 1 金色菱形，w = 1 琥珀圆点）
       if (nurbs.cage) {
+        const cageRuns: ScreenRun[] = []
         for (const seg of preparePolylines(ceros.controlCages, job, false)) {
-          const runs = splitCameraPolylineByDepth(toCameraPts(seg, job), hctx, job.owner, 2.4, true)
-          strokeRuns(ctx, runs, {
-            visibleCss: `rgba(217,119,6,${(0.82 * op).toFixed(3)})`,
-            visibleWidth: 1.05,
-            visibleDash: [4 * scale, 3 * scale],
-            hiddenCss: `rgba(217,119,6,${(0.32 * op).toFixed(3)})`,
-            hiddenWidth: 0.85,
-            hiddenDash: [3 * scale, 4 * scale],
-            scale,
-            cap: 'butt',
-          })
+          cageRuns.push(...splitCameraPolylineByDepth(toCameraPts(seg, job), hctx, job.owner, 2.4, true))
         }
+        strokeRuns(ctx, cageRuns, {
+          visibleCss: `rgba(217,119,6,${(0.82 * op).toFixed(3)})`,
+          visibleWidth: 1.05,
+          visibleDash: [4 * scale, 3 * scale],
+          hiddenCss: `rgba(217,119,6,${(0.32 * op).toFixed(3)})`,
+          hiddenWidth: 0.85,
+          hiddenDash: [3 * scale, 4 * scale],
+          scale,
+          cap: 'butt',
+        })
         drawControlPoints(ctx, ceros.controlPoints, job, hctx, scale, op)
       }
     }

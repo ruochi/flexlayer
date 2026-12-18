@@ -710,6 +710,8 @@ export type MeshSpec =
       type: 'model'
       src: string
       file?: string
+      /** `#selector` 零件筛选片段（例如 `impeller`、`housing,cover`、`!housing`）。 */
+      part?: string
       span?: { x: number; y: number; z: number }
       /** 1 个模型单位对应的像素。写了就保留原始坐标，不再 contain。 */
       unit?: number

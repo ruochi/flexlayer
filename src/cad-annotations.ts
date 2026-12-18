@@ -40,94 +40,118 @@ export type MeshAnchorProjectionSet = {
 
 type Pt3 = { x: number; y: number; z: number }
 
-type LightDepthBuffer = {
-  depth: Float32Array
-  owners: Int16Array
-  pw: number
-  ph: number
-  padL: number
-  padT: number
-  scale: number
-  px: number
-  py: number
-  perspective: Perspective
-}
-
 const MAX_DEPTH_SIDE = 560
 
-function screenInDepth(buf: LightDepthBuffer, p: Pt3): { sx: number; sy: number; invW: number } | null {
-  if (behindCamera(p.z, buf.perspective)) return null
-  const q = project(buf.px, buf.py, buf.perspective, p)
+type AnchorSampleSlot = {
+  ix: number
+  iy: number
+  depth: number
+  owner: number
+}
+
+type ProjectedSampleVert = {
+  z: number
+  sx: number
+  sy: number
+  invW: number
+}
+
+function projectSampleVert(
+  px: number,
+  py: number,
+  perspective: number | 'parallel',
+  padL: number,
+  padT: number,
+  scale: number,
+  p: Pt3,
+): ProjectedSampleVert | null {
+  if (behindCamera(p.z, perspective)) return null
+  const q = project(px, py, perspective, p)
   if (!q) return null
-  const invW = buf.perspective === 'parallel' ? 1 : 1 / Math.max(1e-4, 1 - p.z / buf.perspective)
+  const invW = perspective === 'parallel' ? 1 : 1 / Math.max(1e-4, 1 - p.z / perspective)
   return {
-    sx: (q.x + buf.padL) * buf.scale,
-    sy: (q.y + buf.padT) * buf.scale,
+    z: p.z,
+    sx: (q.x + padL) * scale,
+    sy: (q.y + padT) * scale,
     invW,
   }
 }
 
-function rasterizeTriDepth(buf: LightDepthBuffer, a: Pt3, b: Pt3, c: Pt3, owner: number, doubleSided: boolean) {
-  const sa = screenInDepth(buf, a)
-  const sb = screenInDepth(buf, b)
-  const sc = screenInDepth(buf, c)
-  if (!sa || !sb || !sc) return
+function sampleTriAtSlots(
+  slots: AnchorSampleSlot[],
+  parallel: boolean,
+  sa: ProjectedSampleVert,
+  sb: ProjectedSampleVert,
+  sc: ProjectedSampleVert,
+  owner: number,
+  doubleSided: boolean,
+  gMinX: number,
+  gMaxX: number,
+  gMinY: number,
+  gMaxY: number,
+) {
+  const minX = Math.floor(Math.min(sa.sx, sb.sx, sc.sx))
+  const maxX = Math.ceil(Math.max(sa.sx, sb.sx, sc.sx))
+  if (maxX < gMinX || minX > gMaxX) return
+  const minY = Math.floor(Math.min(sa.sy, sb.sy, sc.sy))
+  const maxY = Math.ceil(Math.max(sa.sy, sb.sy, sc.sy))
+  if (maxY < gMinY || minY > gMaxY) return
+
   const area = (sb.sx - sa.sx) * (sc.sy - sa.sy) - (sb.sy - sa.sy) * (sc.sx - sa.sx)
   if (Math.abs(area) < 1e-8) return
   if (area > 0 && !doubleSided) return
-  let minX = Math.max(0, Math.floor(Math.min(sa.sx, sb.sx, sc.sx)))
-  let maxX = Math.min(buf.pw - 1, Math.ceil(Math.max(sa.sx, sb.sx, sc.sx)))
-  let minY = Math.max(0, Math.floor(Math.min(sa.sy, sb.sy, sc.sy)))
-  let maxY = Math.min(buf.ph - 1, Math.ceil(Math.max(sa.sy, sb.sy, sc.sy)))
-  if (minX > maxX || minY > maxY) return
+
   const e0x = (sb.sy - sc.sy) / area
   const e0y = (sc.sx - sb.sx) / area
   const e1x = (sc.sy - sa.sy) / area
   const e1y = (sa.sx - sc.sx) / area
-  const parallel = buf.perspective === 'parallel'
-  for (let iy = minY; iy <= maxY; iy++) {
-    const py = iy + 0.5
-    let w0 = e0x * (minX + 0.5 - sc.sx) + e0y * (py - sc.sy)
-    let w1 = e1x * (minX + 0.5 - sc.sx) + e1y * (py - sc.sy)
-    for (let ix = minX; ix <= maxX; ix++) {
-      const w2 = 1 - w0 - w1
-      if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4) {
-        let z: number
-        if (parallel) {
-          z = w0 * a.z + w1 * b.z + w2 * c.z
-        } else {
-          const iw = w0 * sa.invW + w1 * sb.invW + w2 * sc.invW
-          z = iw > 1e-8 ? (w0 * a.z * sa.invW + w1 * b.z * sb.invW + w2 * c.z * sc.invW) / iw : -1e30
-        }
-        const di = iy * buf.pw + ix
-        if (z >= buf.depth[di]! - 1e-4) {
-          buf.depth[di] = z
-          buf.owners[di] = owner
-        }
-      }
-      w0 += e0x
-      w1 += e1x
+
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i]!
+    if (slot.ix < minX || slot.ix > maxX || slot.iy < minY || slot.iy > maxY) continue
+    const sx = slot.ix + 0.5 - sc.sx
+    const sy = slot.iy + 0.5 - sc.sy
+    const w0 = e0x * sx + e0y * sy
+    if (w0 < -1e-4) continue
+    const w1 = e1x * sx + e1y * sy
+    if (w1 < -1e-4) continue
+    const w2 = 1 - w0 - w1
+    if (w2 < -1e-4) continue
+    let z: number
+    if (parallel) {
+      z = w0 * sa.z + w1 * sb.z + w2 * sc.z
+    } else {
+      const iw = w0 * sa.invW + w1 * sb.invW + w2 * sc.invW
+      z = iw > 1e-8 ? (w0 * sa.z * sa.invW + w1 * sb.z * sb.invW + w2 * sc.z * sc.invW) / iw : -1e30
+    }
+    if (z >= slot.depth - 1e-4) {
+      slot.depth = z
+      slot.owner = owner
     }
   }
 }
 
-function queryAnchorVisible(buf: LightDepthBuffer, p: Pt3, selfOwner: number): boolean {
-  const s = screenInDepth(buf, p)
+function queryAnchorVisibleSparse(
+  slotLookup: Map<number, AnchorSampleSlot>,
+  pw: number,
+  ph: number,
+  s: ProjectedSampleVert | null,
+  selfOwner: number,
+): boolean {
   if (!s) return false
   const ix = Math.round(s.sx)
   const iy = Math.round(s.sy)
-  if (ix < 0 || iy < 0 || ix >= buf.pw || iy >= buf.ph) return true
+  if (ix < 0 || iy < 0 || ix >= pw || iy >= ph) return true
   for (let dy = -1; dy <= 1; dy++) {
     const yy = iy + dy
-    if (yy < 0 || yy >= buf.ph) continue
+    if (yy < 0 || yy >= ph) continue
     for (let dx = -1; dx <= 1; dx++) {
       const xx = ix + dx
-      if (xx < 0 || xx >= buf.pw) continue
-      const di = yy * buf.pw + xx
-      const stored = buf.depth[di]!
-      if (stored < -1e20) return true
-      const tol = buf.owners[di] === selfOwner ? 5.5 : 2.2
-      if (p.z >= stored - tol) return true
+      if (xx < 0 || xx >= pw) continue
+      const slot = slotLookup.get(yy * pw + xx)
+      if (!slot || slot.depth < -1e20) return true
+      const tol = slot.owner === selfOwner ? 5.5 : 2.2
+      if (s.z >= slot.depth - tol) return true
     }
   }
   return false
@@ -164,50 +188,65 @@ export function projectCameraAnchors(layer: LayerLayoutNode): Map<string, MeshAn
   const py = layer.height / 2 + (layer.vanishY ?? 0)
   let minX = 0, minY = 0, maxX = layer.width, maxY = layer.height
 
-  type TriEntry = { a: Pt3; b: Pt3; c: Pt3; owner: number; doubleSided: boolean }
-  const tris: TriEntry[] = []
+  type PrimBatch = {
+    camVerts: Pt3[]
+    qVerts: Array<{ x: number; y: number } | null>
+    idx: Uint32Array
+    owner: number
+    doubleSided: boolean
+  }
+  const batches: PrimBatch[] = []
   const instanceOwners = new Map<string, number>()
+  const instAnchorsCache = new Map<string, ReturnType<typeof meshAnchorsLocal>>()
+  let totalRawAnchors = 0
   let nextOwner = 1
 
   for (const inst of instances) {
     const node = inst.node
     const owner = nextOwner++
     instanceOwners.set(node.path, owner)
-    const origin = originOffset(node.origin, node.width, node.height)
-    const opacity = inst.opacity * node.opacity
-    const prims = meshPrims(node)
-    const clipSpec = node.clipPlane ?? layer.clipPlane
-    const resolvedClip = clipSpec ? resolveModelClipPlane(clipSpec, prims) : null
+    const anchorInfo = meshAnchorsLocal(node)
+    instAnchorsCache.set(node.path, anchorInfo)
+    totalRawAnchors += anchorInfo.anchors.length
+  }
 
-    for (const prim of prims) {
-      if (!meshWritesDepth(node, opacity, prim.alpha) || prim.indices.length < 3) continue
-      let pos = prim.positions
-      let idx = prim.indices
-      let nor = prim.normals
-      if (resolvedClip) {
-        const clipped = clipMeshByPlane({ positions: pos, normals: nor, indices: idx, plane: resolvedClip })
-        pos = clipped.positions
-        idx = clipped.indices
-      }
-      const vCount = Math.floor(pos.length / 3)
-      const camVerts: Pt3[] = new Array(vCount)
-      for (let i = 0; i < vCount; i++) {
-        const cp = transformPoint(inst.toLayer, origin.x, origin.y, pos[i * 3]!, pos[i * 3 + 1]!, pos[i * 3 + 2]!)
-        camVerts[i] = cp
-        const q = behindCamera(cp.z, perspective) ? null : project(px, py, perspective, cp)
-        if (q) {
-          minX = Math.min(minX, q.x)
-          minY = Math.min(minY, q.y)
-          maxX = Math.max(maxX, q.x)
-          maxY = Math.max(maxY, q.y)
+  if (totalRawAnchors > 0) {
+    for (const inst of instances) {
+      const node = inst.node
+      const owner = instanceOwners.get(node.path) ?? 1
+      const origin = originOffset(node.origin, node.width, node.height)
+      const opacity = inst.opacity * node.opacity
+      const prims = meshPrims(node)
+      const clipSpec = node.clipPlane ?? layer.clipPlane
+      const resolvedClip = clipSpec ? resolveModelClipPlane(clipSpec, prims) : null
+
+      for (const prim of prims) {
+        if (!meshWritesDepth(node, opacity, prim.alpha) || prim.indices.length < 3) continue
+        let pos = prim.positions
+        let idx = prim.indices
+        const nor = prim.normals
+        if (resolvedClip) {
+          const clipped = clipMeshByPlane({ positions: pos, normals: nor, indices: idx, plane: resolvedClip })
+          pos = clipped.positions
+          idx = clipped.indices
         }
-      }
-      const doubleSided = resolvedClip ? true : prim.doubleSided
-      for (let i = 0; i + 2 < idx.length; i += 3) {
-        const a = camVerts[idx[i]!]
-        const b = camVerts[idx[i + 1]!]
-        const c = camVerts[idx[i + 2]!]
-        if (a && b && c) tris.push({ a, b, c, owner, doubleSided })
+        const vCount = Math.floor(pos.length / 3)
+        const camVerts: Pt3[] = new Array(vCount)
+        const qVerts: Array<{ x: number; y: number } | null> = new Array(vCount)
+        for (let i = 0; i < vCount; i++) {
+          const cp = transformPoint(inst.toLayer, origin.x, origin.y, pos[i * 3]!, pos[i * 3 + 1]!, pos[i * 3 + 2]!)
+          camVerts[i] = cp
+          const q = behindCamera(cp.z, perspective) ? null : project(px, py, perspective, cp)
+          qVerts[i] = q
+          if (q) {
+            minX = Math.min(minX, q.x)
+            minY = Math.min(minY, q.y)
+            maxX = Math.max(maxX, q.x)
+            maxY = Math.max(maxY, q.y)
+          }
+        }
+        const doubleSided = resolvedClip ? true : prim.doubleSided
+        batches.push({ camVerts, qVerts, idx, owner, doubleSided })
       }
     }
   }
@@ -221,16 +260,85 @@ export function projectCameraAnchors(layer: LayerLayoutNode): Map<string, MeshAn
   const scale = Math.min(1, MAX_DEPTH_SIDE / Math.max(viewW, viewH))
   const pw = Math.max(1, Math.round(viewW * scale))
   const ph = Math.max(1, Math.round(viewH * scale))
-  const depth = new Float32Array(pw * ph).fill(-1e30)
-  const owners = new Int16Array(pw * ph).fill(-1)
-  const buf: LightDepthBuffer = { depth, owners, pw, ph, padL, padT, scale, px, py, perspective }
-  for (const tri of tris) rasterizeTriDepth(buf, tri.a, tri.b, tri.c, tri.owner, tri.doubleSided)
+
+  const slots: AnchorSampleSlot[] = []
+  const slotLookup = new Map<number, AnchorSampleSlot>()
+  let gMinX = pw, gMaxX = -1, gMinY = ph, gMaxY = -1
+
+  const registerSampleNeighborhood = (s: ProjectedSampleVert | null) => {
+    if (!s) return
+    const ix = Math.round(s.sx)
+    const iy = Math.round(s.sy)
+    if (ix < 0 || iy < 0 || ix >= pw || iy >= ph) return
+    for (let dy = -1; dy <= 1; dy++) {
+      const yy = iy + dy
+      if (yy < 0 || yy >= ph) continue
+      for (let dx = -1; dx <= 1; dx++) {
+        const xx = ix + dx
+        if (xx < 0 || xx >= pw) continue
+        const key = yy * pw + xx
+        if (!slotLookup.has(key)) {
+          const slot: AnchorSampleSlot = { ix: xx, iy: yy, depth: -1e30, owner: -1 }
+          slotLookup.set(key, slot)
+          slots.push(slot)
+          if (xx < gMinX) gMinX = xx
+          if (xx > gMaxX) gMaxX = xx
+          if (yy < gMinY) gMinY = yy
+          if (yy > gMaxY) gMaxY = yy
+        }
+      }
+    }
+  }
+
+  for (const inst of instances) {
+    const node = inst.node
+    const origin = originOffset(node.origin, node.width, node.height)
+    const rawAnchors = instAnchorsCache.get(node.path)?.anchors ?? []
+    for (const a of rawAnchors) {
+      const cam = transformPoint(inst.toLayer, origin.x, origin.y, a.point[0], a.point[1], a.point[2])
+      registerSampleNeighborhood(projectSampleVert(px, py, perspective, padL, padT, scale, cam))
+      if (a.pointB) {
+        const camB = transformPoint(inst.toLayer, origin.x, origin.y, a.pointB[0], a.pointB[1], a.pointB[2])
+        registerSampleNeighborhood(projectSampleVert(px, py, perspective, padL, padT, scale, camB))
+      }
+    }
+  }
+
+  if (slots.length > 0) {
+    const parallel = perspective === 'parallel'
+    for (const batch of batches) {
+      const { camVerts, qVerts, idx, owner, doubleSided } = batch
+      const pVerts: Array<ProjectedSampleVert | null> = new Array(camVerts.length)
+      for (let i = 0; i < camVerts.length; i++) {
+        const q = qVerts[i]
+        if (!q) {
+          pVerts[i] = null
+          continue
+        }
+        const cp = camVerts[i]!
+        pVerts[i] = {
+          z: cp.z,
+          sx: (q.x + padL) * scale,
+          sy: (q.y + padT) * scale,
+          invW: parallel ? 1 : 1 / Math.max(1e-4, 1 - cp.z / perspective),
+        }
+      }
+      for (let i = 0; i + 2 < idx.length; i += 3) {
+        const sa = pVerts[idx[i]!]
+        const sb = pVerts[idx[i + 1]!]
+        const sc = pVerts[idx[i + 2]!]
+        if (sa && sb && sc) {
+          sampleTriAtSlots(slots, parallel, sa, sb, sc, owner, doubleSided, gMinX, gMaxX, gMinY, gMaxY)
+        }
+      }
+    }
+  }
 
   for (const inst of instances) {
     const node = inst.node
     const owner = instanceOwners.get(node.path) ?? 1
     const origin = originOffset(node.origin, node.width, node.height)
-    const { anchors: rawAnchors, cadUnitsPerPx } = meshAnchorsLocal(node)
+    const { anchors: rawAnchors, cadUnitsPerPx } = instAnchorsCache.get(node.path) ?? meshAnchorsLocal(node)
     const projectedMap: Record<string, ProjectedAnchor> = {}
     const localPoints = new Map<string, { point: [number, number, number]; pointB?: [number, number, number]; value?: number; label?: string }>()
 
@@ -246,7 +354,8 @@ export function projectCameraAnchors(layer: LayerLayoutNode): Map<string, MeshAn
       const xy = project(px, py, perspective, cam)
       if (!xy) continue
       const pScale = perspective === 'parallel' ? 1 : 1 / Math.max(1e-4, 1 - cam.z / perspective)
-      const vis = queryAnchorVisible(buf, cam, owner)
+      const sCam = projectSampleVert(px, py, perspective, padL, padT, scale, cam)
+      const vis = queryAnchorVisibleSparse(slotLookup, pw, ph, sCam, owner)
 
       let outward: { x: number; y: number } | undefined
       if (a.normal) {
@@ -265,11 +374,12 @@ export function projectCameraAnchors(layer: LayerLayoutNode): Map<string, MeshAn
         const camB = transformPoint(inst.toLayer, origin.x, origin.y, a.pointB[0], a.pointB[1], a.pointB[2])
         const xyB = behindCamera(camB.z, perspective) ? null : project(px, py, perspective, camB)
         if (xyB) {
+          const sCamB = projectSampleVert(px, py, perspective, padL, padT, scale, camB)
           pointB = {
             x: xyB.x,
             y: xyB.y,
             depth: camB.z,
-            visible: queryAnchorVisible(buf, camB, owner),
+            visible: queryAnchorVisibleSparse(slotLookup, pw, ph, sCamB, owner),
           }
         }
       }
@@ -429,6 +539,7 @@ export function buildCadAnnotationNodes(
   }
 
   const callouts: CalloutPlan[] = []
+  const dimBoxes: Array<{ x: number; y: number; w: number; h: number }> = []
   const outputs: Array<{ generated: LayerNode; path: string; sourceNode: LayerNode }> = []
 
   const defaultBg = isDarkTheme ? 'rgba(15,23,42,0.92)' : 'rgba(255,255,255,0.95)'
@@ -592,6 +703,7 @@ export function buildCadAnnotationNodes(
       const badgeH = Math.ceil(fontSize * 1.5 + 10)
       const bx = clampX(mx - badgeW / 2, safePadX)
       const by = clampY(my - badgeH / 2, safePadY)
+      dimBoxes.push({ x: bx, y: by, w: badgeW, h: badgeH })
 
       const dimNode = h(
         'layer',
@@ -674,8 +786,23 @@ export function buildCadAnnotationNodes(
     }
   }
 
-  // 对左右两侧的 <cad-callout> 自动按垂直位置排序并去重叠（保证零 text-overlap 与零越界！）
+  // 先避让所有 <cad-dimension> 尺寸读数铭牌，再对左右两侧的 <cad-callout> 按垂直位置排序去重叠
   const safeMarginY = Math.max(16, Math.ceil(layer.height * 0.055))
+  for (const c of callouts) {
+    for (const db of dimBoxes) {
+      const overlapX = c.cardX < db.x + db.w + 12 && c.cardX + c.cardW + 12 > db.x
+      const overlapY = c.cardY < db.y + db.h + 10 && c.cardY + c.cardH + 10 > db.y
+      if (overlapX && overlapY) {
+        const aboveY = db.y - c.cardH - 12
+        const belowY = db.y + db.h + 12
+        if (aboveY >= safeMarginY) {
+          c.cardY = aboveY
+        } else if (belowY + c.cardH <= layer.height - safeMarginY) {
+          c.cardY = belowY
+        }
+      }
+    }
+  }
   for (const side of ['left', 'right'] as const) {
     const group = callouts.filter((c) => c.side === side).sort((a, b) => a.cardY - b.cardY)
     if (group.length === 0) continue

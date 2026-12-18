@@ -49,6 +49,8 @@ export type GlbPrimitive = {
   pointPx?: number
   /** Ceros 导出的精确解析曲率 `[mean_H, gauss_K]`，逐顶点 VEC2。 */
   curvatures?: Float32Array
+  /** glTF mesh.name 或 node.name 零件名回退（即使非 Ceros 多网格 GLB 也可按 #partSelector 筛选）。 */
+  partName?: string
   /** Ceros 导出的精确 B-Rep 拓扑棱线、修剪等参线、NURBS 控制网与孔轴中心线（已随网格节点变换到模型空间）。 */
   ceros?: CerosMeshExtras
   /** Ceros 导出的根级三维空间锚点与自由 NURBS 构造曲线（挂在该文件的首个图元上）。 */
@@ -80,6 +82,14 @@ export type CerosAnchor3D = {
   normal?: [number, number, number]
   label?: string
   value?: number
+  ownerObjectId?: string
+  ownerName?: string
+}
+
+export type CerosDfmStats = {
+  overhangRatio: number
+  maxOverhangDeg: number
+  bedContactAreaMm2: number
 }
 
 export type CerosMeshExtras = {
@@ -87,6 +97,10 @@ export type CerosMeshExtras = {
   name?: string
   kind?: string
   layer?: string
+  partRole?: string
+  explodeOffset?: [number, number, number]
+  explodeOrder?: number
+  dfm?: CerosDfmStats
   edges: CerosEdge3D[]
   uvCurves: Float32Array[]
   controlCages: Float32Array[]
@@ -99,6 +113,7 @@ export type CerosSceneExtras = {
   version: number
   unitToMeters: number
   bboxCad?: { min: [number, number, number]; max: [number, number, number] }
+  teardown?: Record<string, unknown>
   freeCurves: Array<{
     id?: string
     name?: string
@@ -297,7 +312,12 @@ function parseFlatPolyline(raw: unknown, world: Mat4): Float32Array | null {
   return pts.length >= 6 ? Float32Array.from(pts) : null
 }
 
-function parseCerosMeshExtras(raw: unknown, world: Mat4, normalsOf: number[]): CerosMeshExtras | undefined {
+function parseCerosMeshExtras(
+  raw: unknown,
+  world: Mat4,
+  normalsOf: number[],
+  fallbackName?: string,
+): CerosMeshExtras | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const src = raw as Record<string, unknown>
   const edges: CerosEdge3D[] = []
@@ -305,7 +325,7 @@ function parseCerosMeshExtras(raw: unknown, world: Mat4, normalsOf: number[]): C
     for (const item of src.edges) {
       if (!item || typeof item !== 'object') continue
       const rec = item as Record<string, unknown>
-      const pts = parseFlatPolyline(rec.pts, world)
+      const pts = parseFlatPolyline(rec.points ?? rec.pts, world)
       if (!pts) continue
       const roleRaw = typeof rec.role === 'string' ? rec.role : 'sharp'
       const role: CerosEdgeRole =
@@ -366,14 +386,54 @@ function parseCerosMeshExtras(raw: unknown, world: Mat4, normalsOf: number[]): C
       })
     }
   }
-  if (!edges.length && !uvCurves.length && !controlCages.length && !controlPoints.length && !centerlines.length) {
+
+  const rawObjId = typeof src.objectId === 'string' && src.objectId.trim() !== '' ? src.objectId : src.id
+  const objectId = typeof rawObjId === 'string' && rawObjId.trim() !== '' ? rawObjId.trim() : undefined
+  const name =
+    typeof src.name === 'string' && src.name.trim() !== ''
+      ? src.name.trim()
+      : fallbackName
+  const kind = typeof src.kind === 'string' && src.kind.trim() !== '' ? src.kind.trim() : undefined
+  const layer = typeof src.layer === 'string' && src.layer.trim() !== '' ? src.layer.trim() : undefined
+  const partRole = typeof src.partRole === 'string' && src.partRole.trim() !== '' ? src.partRole.trim() : undefined
+  let explodeOffset: [number, number, number] | undefined
+  if (Array.isArray(src.explodeOffset) && src.explodeOffset.length >= 3) {
+    const ox = Number(src.explodeOffset[0])
+    const oy = Number(src.explodeOffset[1])
+    const oz = Number(src.explodeOffset[2])
+    if (Number.isFinite(ox) && Number.isFinite(oy) && Number.isFinite(oz)) {
+      const o0 = applyPoint(world, 0, 0, 0)
+      const o1 = applyPoint(world, ox, oy, oz)
+      explodeOffset = [o1[0] - o0[0], o1[1] - o0[1], o1[2] - o0[2]]
+    }
+  }
+  const explodeOrder =
+    typeof src.explodeOrder === 'number' && Number.isFinite(src.explodeOrder) ? src.explodeOrder : undefined
+  let dfm: CerosDfmStats | undefined
+  if (src.dfm && typeof src.dfm === 'object' && !Array.isArray(src.dfm)) {
+    const d = src.dfm as Record<string, unknown>
+    dfm = {
+      overhangRatio: Number(d.overhangRatio) || 0,
+      maxOverhangDeg: Number(d.maxOverhangDeg) || 0,
+      bedContactAreaMm2: Number(d.bedContactAreaMm2) || 0,
+    }
+  }
+
+  const hasMeta = Boolean(
+    objectId || name || kind || layer || partRole || explodeOffset || explodeOrder != null || dfm,
+  )
+  if (!hasMeta && !edges.length && !uvCurves.length && !controlCages.length && !controlPoints.length && !centerlines.length) {
     return undefined
   }
   return {
-    ...(typeof src.objectId === 'string' ? { objectId: src.objectId } : {}),
-    ...(typeof src.name === 'string' ? { name: src.name } : {}),
-    ...(typeof src.kind === 'string' ? { kind: src.kind } : {}),
-    ...(typeof src.layer === 'string' ? { layer: src.layer } : {}),
+    ...(objectId ? { objectId } : {}),
+    ...(name ? { name } : {}),
+    ...(kind ? { kind } : {}),
+    ...(layer ? { layer } : {}),
+    ...(partRole ? { partRole } : {}),
+    ...(explodeOffset ? { explodeOffset } : {}),
+    ...(explodeOrder != null ? { explodeOrder } : {}),
+    ...(dfm ? { dfm } : {}),
     edges,
     uvCurves,
     controlCages,
@@ -434,10 +494,20 @@ function parseCerosSceneExtras(raw: unknown): CerosSceneExtras | undefined {
         ...(normal ? { normal } : {}),
         ...(typeof rec.label === 'string' ? { label: rec.label } : {}),
         ...(typeof rec.value === 'number' && Number.isFinite(rec.value) ? { value: rec.value } : {}),
+        ...(typeof rec.ownerObjectId === 'string' && rec.ownerObjectId.trim() !== ''
+          ? { ownerObjectId: rec.ownerObjectId.trim() }
+          : {}),
+        ...(typeof rec.ownerName === 'string' && rec.ownerName.trim() !== ''
+          ? { ownerName: rec.ownerName.trim() }
+          : {}),
       })
     }
   }
-  if (!freeCurves.length && !anchors.length && typeof src.unitToMeters !== 'number') return undefined
+  const teardown =
+    src.teardown && typeof src.teardown === 'object' && !Array.isArray(src.teardown)
+      ? (src.teardown as Record<string, unknown>)
+      : undefined
+  if (!freeCurves.length && !anchors.length && typeof src.unitToMeters !== 'number' && !teardown) return undefined
   let bboxCad: CerosSceneExtras['bboxCad']
   if (src.bboxCad && typeof src.bboxCad === 'object') {
     const bb = src.bboxCad as Record<string, unknown>
@@ -452,6 +522,7 @@ function parseCerosSceneExtras(raw: unknown): CerosSceneExtras | undefined {
     version: typeof src.version === 'number' ? src.version : 1,
     unitToMeters: typeof src.unitToMeters === 'number' && src.unitToMeters > 0 ? src.unitToMeters : 0.001,
     ...(bboxCad ? { bboxCad } : {}),
+    ...(teardown ? { teardown } : {}),
     freeCurves,
     anchors,
   }
@@ -466,7 +537,7 @@ function chunk(primitives: GlbPrimitive[], json: GltfJson, bin: Buffer) {
     const node = nodes[index]
     if (!node) return
     const world = mul(parent, nodeLocal(node))
-    if (node.mesh != null) emitMesh(json, bin, node.mesh, world, primitives)
+    if (node.mesh != null) emitMesh(json, bin, node.mesh, world, primitives, node.name)
     for (const child of node.children ?? []) walk(child, world)
   }
   for (const index of roots) walk(index, IDENTITY)
@@ -477,11 +548,25 @@ function chunk(primitives: GlbPrimitive[], json: GltfJson, bin: Buffer) {
   return primitives
 }
 
-function emitMesh(json: GltfJson, bin: Buffer, meshIndex: number, world: Mat4, out: GlbPrimitive[]) {
+function emitMesh(json: GltfJson, bin: Buffer, meshIndex: number, world: Mat4, out: GlbPrimitive[], nodeName?: string) {
   const mesh = json.meshes?.[meshIndex]
   if (!mesh?.primitives) return
   const normalsOf = normalMat(world)
-  const meshCeros = parseCerosMeshExtras(mesh.extras?.ceros, world, normalsOf)
+  const fallbackName =
+    (typeof mesh.name === 'string' && mesh.name.trim() !== '' ? mesh.name.trim() : undefined) ??
+    (typeof nodeName === 'string' && nodeName.trim() !== '' ? nodeName.trim() : undefined)
+  const meshCeros = parseCerosMeshExtras(mesh.extras?.ceros, world, normalsOf, fallbackName)
+  const meshCerosMetaOnly: CerosMeshExtras | undefined = meshCeros
+    ? {
+        ...meshCeros,
+        edges: [],
+        uvCurves: [],
+        controlCages: [],
+        controlPoints: [],
+        centerlines: [],
+      }
+    : undefined
+  const partName = meshCeros?.name ?? fallbackName
   let attachedCeros = false
   for (const prim of mesh.primitives) {
     if (prim.mode != null && prim.mode !== 4) continue
@@ -544,12 +629,13 @@ function emitMesh(json: GltfJson, bin: Buffer, meshIndex: number, world: Mat4, o
     const anisotropy = ext.KHR_materials_anisotropy?.anisotropyStrength
     const strength = ext.KHR_materials_emissive_strength?.emissiveStrength
     const emit = material?.emissiveFactor
-    const cerosForPrim = !attachedCeros && meshCeros ? (attachedCeros = true, meshCeros) : undefined
+    const cerosForPrim = !attachedCeros && meshCeros ? (attachedCeros = true, meshCeros) : meshCerosMetaOnly
     out.push({
       positions,
       normals,
       ...(uvs ? { uvs } : {}),
       ...(curvatures ? { curvatures } : {}),
+      ...(partName ? { partName } : {}),
       ...(cerosForPrim ? { ceros: cerosForPrim } : {}),
       indices,
       color: [factor[0] ?? 1, factor[1] ?? 1, factor[2] ?? 1, factor[3] ?? 1],
@@ -582,18 +668,43 @@ export function parseGlb(buf: Buffer): GlbPrimitive[] {
   return chunk([], json, bin)
 }
 
-export function resolveModelFile(src: string, baseDir: string): { file?: string; reason: 'empty' | 'type' | 'missing' | 'ok' } {
+export function splitModelSrc(src: string): { pathPart: string; partSelector?: string; emptyNegatedSelector?: boolean } {
   const trimmed = src.trim()
-  if (!trimmed) return { reason: 'empty' }
-  if (!trimmed.toLowerCase().endsWith('.glb')) return { reason: 'type' }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return { reason: 'type' }
-  const file = isAbsolute(trimmed) ? trimmed : resolve(baseDir, trimmed)
+  const hashIdx = trimmed.indexOf('#')
+  if (hashIdx < 0) return { pathPart: trimmed }
+  const pathPart = trimmed.slice(0, hashIdx).trim()
+  const frag = trimmed.slice(hashIdx + 1).trim()
+  if (!frag) return { pathPart }
+  const stripped = frag.replace(/^[!,\s]+/, '').trim()
+  if (!stripped) return { pathPart, emptyNegatedSelector: true }
+  return { pathPart, partSelector: frag }
+}
+
+export function resolveModelFile(
+  src: string,
+  baseDir: string,
+): {
+  file?: string
+  partSelector?: string
+  emptyNegatedSelector?: boolean
+  reason: 'empty' | 'type' | 'missing' | 'ok'
+} {
+  const { pathPart, partSelector, emptyNegatedSelector } = splitModelSrc(src)
+  if (!pathPart) return { reason: 'empty' }
+  if (!pathPart.toLowerCase().endsWith('.glb')) return { reason: 'type' }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(pathPart)) return { reason: 'type' }
+  const file = isAbsolute(pathPart) ? pathPart : resolve(baseDir, pathPart)
   try {
     if (!statSync(file).isFile()) return { reason: 'missing' }
   } catch {
     return { reason: 'missing' }
   }
-  return { file, reason: 'ok' }
+  return {
+    file,
+    ...(partSelector ? { partSelector } : {}),
+    ...(emptyNegatedSelector ? { emptyNegatedSelector: true } : {}),
+    reason: 'ok',
+  }
 }
 
 function pad4(buf: Buffer, fill: number): Buffer {
@@ -632,6 +743,46 @@ export function primitiveSpan(prims: GlbPrimitive[]): { x: number; y: number; z:
   return { x: bounds.maxX - bounds.minX, y: bounds.maxY - bounds.minY, z: bounds.maxZ - bounds.minZ }
 }
 
+type CachedGlbEntry = {
+  stamp: string
+  prims: GlbPrimitive[]
+  bounds: { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number } | null
+}
+
+const GLB_FILE_CACHE = new Map<string, CachedGlbEntry>()
+const GLB_FILE_CACHE_CAP = 24
+
+/** 按文件路径 + mtime/size 缓存解析后的 GLB 图元与原始包围盒，避免动画逐帧重复读取和解析大体积 NURBS GLB。 */
+export function readParsedGlb(file: string): CachedGlbEntry | null {
+  let stamp = ''
+  try {
+    const st = statSync(file)
+    if (!st.isFile()) return null
+    stamp = `${st.mtimeMs}:${st.size}`
+  } catch {
+    return null
+  }
+  const hit = GLB_FILE_CACHE.get(file)
+  if (hit && hit.stamp === stamp) {
+    GLB_FILE_CACHE.delete(file)
+    GLB_FILE_CACHE.set(file, hit)
+    return hit
+  }
+  try {
+    const prims = parseGlb(readFileSync(file))
+    const entry: CachedGlbEntry = { stamp, prims, bounds: primitiveBounds(prims) }
+    GLB_FILE_CACHE.delete(file)
+    GLB_FILE_CACHE.set(file, entry)
+    if (GLB_FILE_CACHE.size > GLB_FILE_CACHE_CAP) {
+      const oldest = GLB_FILE_CACHE.keys().next().value
+      if (oldest !== undefined) GLB_FILE_CACHE.delete(oldest)
+    }
+    return entry
+  } catch {
+    return null
+  }
+}
+
 /** 模型在 glTF 空间里的包围盒尺寸。拟合前的原始跨度。 */
 export function glbSpan(file: string): { x: number; y: number; z: number } | null {
   const bounds = glbBounds(file)
@@ -641,11 +792,7 @@ export function glbSpan(file: string): { x: number; y: number; z: number } | nul
 
 /** 模型在 glTF 空间里的包围盒。读失败时是 null。 */
 export function glbBounds(file: string): { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number } | null {
-  try {
-    return primitiveBounds(parseGlb(readFileSync(file)))
-  } catch {
-    return null
-  }
+  return readParsedGlb(file)?.bounds ?? null
 }
 
 /** 一个轴对齐的单位立方体，边长 2，中心在原点。给例子和测试用。 */

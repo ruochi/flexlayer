@@ -190,14 +190,283 @@ function buildMockCerosNurbsGlb(): Buffer {
   return Buffer.concat([header, jh, jsonBuf, bh, bin])
 }
 
+/**
+ * 构造双零件装配体 GLB：
+ * - Mesh 0 (`outer_housing`, role `housing`)：蓝色金属外壳空心圆筒，带 Ceros B-Rep 棱线、DFM 统计与爆炸向量
+ * - Mesh 1 (`nurbs_impeller`, role `rotor`)：包裹在外壳内部的金色黄铜实心叶轮芯轴（仅用 glTF node.name + Ceros 元数据）
+ */
+function buildMockCerosAssemblyGlb(): Buffer {
+  const buildClosedCylinder = (r: number, hLen: number, segs: number) => {
+    const pos: number[] = []
+    const nor: number[] = []
+    const idx: number[] = []
+    // Side wall
+    for (let iv = 0; iv <= 1; iv++) {
+      const y = (iv - 0.5) * hLen
+      for (let iu = 0; iu <= segs; iu++) {
+        const a = (iu / segs) * Math.PI * 2
+        const cx = Math.cos(a)
+        const cz = Math.sin(a)
+        pos.push(r * cx, y, r * cz)
+        nor.push(cx, 0, cz)
+      }
+    }
+    const stride = segs + 1
+    for (let iu = 0; iu < segs; iu++) {
+      const a = iu
+      const b = iu + 1
+      const c = stride + iu
+      const d = stride + iu + 1
+      idx.push(a, c, b, b, c, d)
+    }
+    // Top & bottom caps
+    for (const dir of [1, -1] as const) {
+      const y = dir * 0.5 * hLen
+      const centerIdx = pos.length / 3
+      pos.push(0, y, 0)
+      nor.push(0, dir, 0)
+      const ringStart = pos.length / 3
+      for (let iu = 0; iu <= segs; iu++) {
+        const a = (iu / segs) * Math.PI * 2
+        pos.push(r * Math.cos(a), y, r * Math.sin(a))
+        nor.push(0, dir, 0)
+      }
+      for (let iu = 0; iu < segs; iu++) {
+        if (dir > 0) idx.push(centerIdx, ringStart + iu + 1, ringStart + iu)
+        else idx.push(centerIdx, ringStart + iu, ringStart + iu + 1)
+      }
+    }
+    return { pos, nor, idx }
+  }
+
+  const buildHollowClosedShell = (rOut: number, rIn: number, hLen: number, segs: number) => {
+    const pos: number[] = []
+    const nor: number[] = []
+    const idx: number[] = []
+    const halfH = 0.5 * hLen
+    const innerHalfH = 0.5 * hLen - (rOut - rIn) * 0.45
+
+    // 1) Outer cylindrical wall (outward normal)
+    const outBase = pos.length / 3
+    for (let iv = 0; iv <= 1; iv++) {
+      const y = iv === 0 ? -halfH : halfH
+      for (let iu = 0; iu <= segs; iu++) {
+        const a = (iu / segs) * Math.PI * 2
+        pos.push(rOut * Math.cos(a), y, rOut * Math.sin(a))
+        nor.push(Math.cos(a), 0, Math.sin(a))
+      }
+    }
+    const stride = segs + 1
+    for (let iu = 0; iu < segs; iu++) {
+      const a = outBase + iu
+      const b = a + 1
+      const c = a + stride
+      const d = c + 1
+      idx.push(a, c, b, b, c, d)
+    }
+
+    // 2) Inner cavity cylindrical wall (inward normal)
+    const inBase = pos.length / 3
+    for (let iv = 0; iv <= 1; iv++) {
+      const y = iv === 0 ? -innerHalfH : innerHalfH
+      for (let iu = 0; iu <= segs; iu++) {
+        const a = (iu / segs) * Math.PI * 2
+        pos.push(rIn * Math.cos(a), y, rIn * Math.sin(a))
+        nor.push(-Math.cos(a), 0, -Math.sin(a))
+      }
+    }
+    for (let iu = 0; iu < segs; iu++) {
+      const a = inBase + iu
+      const b = a + 1
+      const c = a + stride
+      const d = c + 1
+      idx.push(a, b, c, b, d, c)
+    }
+
+    // 3) Outer top & bottom caps + inner cavity top & bottom ceilings (fully enclosed hollow shell)
+    for (const [y, ny, r, flip] of [
+      [halfH, 1, rOut, false],
+      [-halfH, -1, rOut, true],
+      [innerHalfH, -1, rIn, true],
+      [-innerHalfH, 1, rIn, false],
+    ] as const) {
+      const centerIdx = pos.length / 3
+      pos.push(0, y, 0)
+      nor.push(0, ny, 0)
+      const ringStart = pos.length / 3
+      for (let iu = 0; iu <= segs; iu++) {
+        const a = (iu / segs) * Math.PI * 2
+        pos.push(r * Math.cos(a), y, r * Math.sin(a))
+        nor.push(0, ny, 0)
+      }
+      for (let iu = 0; iu < segs; iu++) {
+        if (!flip) idx.push(centerIdx, ringStart + iu + 1, ringStart + iu)
+        else idx.push(centerIdx, ringStart + iu, ringStart + iu + 1)
+      }
+    }
+    return { pos, nor, idx }
+  }
+
+  const housingGeo = buildHollowClosedShell(0.11, 0.074, 0.18, 24)
+  const impellerGeo = buildClosedCylinder(0.056, 0.125, 20)
+
+  const packF32 = (arr: number[]) => {
+    const b = Buffer.alloc(arr.length * 4)
+    arr.forEach((n, i) => b.writeFloatLE(n, i * 4))
+    return b
+  }
+  const packU32 = (arr: number[]) => {
+    const b = Buffer.alloc(arr.length * 4)
+    arr.forEach((n, i) => b.writeUInt32LE(n, i * 4))
+    return b
+  }
+
+  const chunks = [
+    packF32(housingGeo.pos),
+    packF32(housingGeo.nor),
+    packU32(housingGeo.idx),
+    packF32(impellerGeo.pos),
+    packF32(impellerGeo.nor),
+    packU32(impellerGeo.idx),
+  ]
+  const views: Array<{ buffer: number; byteOffset: number; byteLength: number }> = []
+  let offset = 0
+  for (const ch of chunks) {
+    views.push({ buffer: 0, byteOffset: offset, byteLength: ch.length })
+    offset += ch.length
+  }
+  const bin = pad4(Buffer.concat(chunks), 0)
+
+  const ringPts = (yy: number, rr: number) => {
+    const pts: number[] = []
+    for (let i = 0; i <= 24; i++) {
+      const a = (i / 24) * Math.PI * 2
+      pts.push(rr * Math.cos(a), yy, rr * Math.sin(a))
+    }
+    return pts
+  }
+
+  const json = {
+    asset: { version: '2.0', generator: 'ceros-assembly-test' },
+    scene: 0,
+    scenes: [{ nodes: [0, 1] }],
+    nodes: [
+      { mesh: 0, name: 'outer_housing' },
+      { mesh: 1, name: 'nurbs_impeller' },
+    ],
+    materials: [
+      {
+        pbrMetallicRoughness: {
+          baseColorFactor: [0.14, 0.36, 0.82, 1],
+          metallicFactor: 0.35,
+          roughnessFactor: 0.32,
+        },
+        doubleSided: true,
+      },
+      {
+        pbrMetallicRoughness: {
+          baseColorFactor: [0.94, 0.72, 0.14, 1],
+          metallicFactor: 0.65,
+          roughnessFactor: 0.25,
+        },
+        doubleSided: true,
+      },
+    ],
+    meshes: [
+      {
+        name: 'outer_housing',
+        primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 }],
+        extras: {
+          ceros: {
+            objectId: 'part-housing',
+            name: 'outer_housing',
+            layer: 'shell',
+            partRole: 'housing',
+            explodeOffset: [0, 0.12, 0],
+            explodeOrder: 2,
+            dfm: { overhangRatio: 0.08, maxOverhangDeg: 52.5, bedContactAreaMm2: 1420 },
+            edges: [
+              { role: 'sharp', pts: ringPts(0.09, 0.11) },
+              { role: 'sharp', pts: ringPts(-0.09, 0.11) },
+            ],
+          },
+        },
+      },
+      {
+        // 故意省略 ceros.name，验证 glTF node.name 回退到 ceros.name 与 partName
+        primitives: [{ attributes: { POSITION: 3, NORMAL: 4 }, indices: 5, material: 1 }],
+        extras: {
+          ceros: {
+            objectId: 'part-rotor',
+            partRole: 'rotor',
+            explodeOffset: [0, -0.06, 0],
+            explodeOrder: 1,
+          },
+        },
+      },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: housingGeo.pos.length / 3, type: 'VEC3' },
+      { bufferView: 1, componentType: 5126, count: housingGeo.nor.length / 3, type: 'VEC3' },
+      { bufferView: 2, componentType: 5125, count: housingGeo.idx.length, type: 'SCALAR' },
+      { bufferView: 3, componentType: 5126, count: impellerGeo.pos.length / 3, type: 'VEC3' },
+      { bufferView: 4, componentType: 5126, count: impellerGeo.nor.length / 3, type: 'VEC3' },
+      { bufferView: 5, componentType: 5125, count: impellerGeo.idx.length, type: 'SCALAR' },
+    ],
+    bufferViews: views,
+    buffers: [{ byteLength: bin.length }],
+    extras: {
+      ceros: {
+        version: 2,
+        unitToMeters: 0.001,
+        teardown: { assemblyType: 'turbopump', stages: 2 },
+        anchors: [
+          {
+            name: 'housing_rim',
+            kind: 'feature',
+            point: [-0.11, 0.09, 0],
+            ownerObjectId: 'part-housing',
+            ownerName: 'outer_housing',
+            label: '泵壳上端法兰',
+          },
+          {
+            name: 'rotor_tip',
+            kind: 'feature',
+            point: [0, 0.04, 0.052],
+            ownerObjectId: 'part-rotor',
+            ownerName: 'nurbs_impeller',
+            label: '叶轮芯轴前缘',
+          },
+        ],
+      },
+    },
+  }
+
+  const jsonBuf = pad4(Buffer.from(JSON.stringify(json)), 0x20)
+  const header = Buffer.alloc(12)
+  header.write('glTF', 0)
+  header.writeUInt32LE(2, 4)
+  header.writeUInt32LE(12 + 8 + jsonBuf.length + 8 + bin.length, 8)
+  const jh = Buffer.alloc(8)
+  jh.writeUInt32LE(jsonBuf.length, 0)
+  jh.writeUInt32LE(0x4e4f534a, 4)
+  const bh = Buffer.alloc(8)
+  bh.writeUInt32LE(bin.length, 0)
+  bh.writeUInt32LE(0x004e4942, 4)
+  return Buffer.concat([header, jh, jsonBuf, bh, bin])
+}
+
 describe('Ceros NURBS 工程图渲染与 3D↔2D 同坐标系标注', () => {
   let tempDir = ''
   let glbPath = ''
+  let assemblyGlbPath = ''
 
   beforeAll(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'flexlayer-nurbs-'))
     glbPath = join(tempDir, 'nozzle.glb')
+    assemblyGlbPath = join(tempDir, 'turbopump.glb')
     writeFileSync(glbPath, buildMockCerosNurbsGlb())
+    writeFileSync(assemblyGlbPath, buildMockCerosAssemblyGlb())
   })
 
   afterAll(() => {
@@ -300,5 +569,222 @@ describe('Ceros NURBS 工程图渲染与 3D↔2D 同坐标系标注', () => {
       expect(res.height).toBe(540)
       expect(res.rgba.length).toBe(720 * 540 * 4)
     }
+  })
+
+  it('无损解析装配体 Ceros 扩展元数据（explodeOffset / explodeOrder / partRole / dfm / owner / teardown 与 node.name 回退）', () => {
+    const prims = parseGlb(buildMockCerosAssemblyGlb())
+    expect(prims.length).toBe(2)
+    const housing = prims[0]!
+    const rotor = prims[1]!
+    expect(housing.partName).toBe('outer_housing')
+    expect(housing.ceros?.partRole).toBe('housing')
+    expect(housing.ceros?.explodeOffset).toEqual([0, 0.12, 0])
+    expect(housing.ceros?.explodeOrder).toBe(2)
+    expect(housing.ceros?.dfm).toEqual({
+      overhangRatio: 0.08,
+      maxOverhangDeg: 52.5,
+      bedContactAreaMm2: 1420,
+    })
+    // Mesh 1 省略了 ceros.name，应自动从 glTF node.name 回退到 partName 与 ceros.name
+    expect(rotor.partName).toBe('nurbs_impeller')
+    expect(rotor.ceros?.name).toBe('nurbs_impeller')
+    expect(rotor.ceros?.partRole).toBe('rotor')
+    expect(rotor.ceros?.explodeOrder).toBe(1)
+    expect(housing.cerosScene?.teardown).toEqual({ assemblyType: 'turbopump', stages: 2 })
+    expect(housing.cerosScene?.anchors[0]?.ownerObjectId).toBe('part-housing')
+    expect(housing.cerosScene?.anchors[1]?.ownerName).toBe('nurbs_impeller')
+  })
+
+  it('<model fill="none" nurbs="all"> 输出零底色透明深度遮挡线框，并可通过双层 <layer camera> + <mask> + blend="screen" 无缝扫描叠印', async () => {
+    const cam = 'fov 35, orbit 34 22, distance 900'
+
+    // 1) 独立无背景渲染 fill="none"：验证无墨迹区域 alpha === 0，且存在受深度遮挡的 NURBS/B-Rep 矢量线墨迹
+    const wireOnly = await renderLayer(
+      h(
+        'layer',
+        { width: '640', height: '480' },
+        h(
+          'layer',
+          { x: '0', y: '0', width: '640', height: '480', camera: cam },
+          h('model', { src: glbPath, x: '160', y: '80', width: '320', height: '320', fill: 'none', nurbs: 'all' }),
+        ),
+      ),
+      { baseDir: tempDir, format: 'rgba' },
+    )
+    expect(wireOnly.report.issues).toEqual([])
+
+    let transparentInterior = 0
+    let inkPixels = 0
+    for (let y = 140; y < 340; y++) {
+      for (let x = 230; x < 410; x++) {
+        const a = wireOnly.rgba[(y * 640 + x) * 4 + 3]!
+        if (a === 0) transparentInterior++
+        else if (a > 80) inkPixels++
+      }
+    }
+    // 零件投影中心区域内：既有清晰的 NURBS 线墨迹，也有大片完全透明（alpha === 0）的无底色空隙
+    expect(inkPixels).toBeGreaterThan(250)
+    expect(transparentInterior).toBeGreaterThan(8000)
+
+    // 2) 双层 <layer camera> 叠印：底层 shading="studio"，上层 <mask><rect 右半屏/></mask> + blend="screen" + fill="none"
+    const studioOnly = await renderLayer(
+      h(
+        'layer',
+        { width: '640', height: '480', background: '#0b1120' },
+        h(
+          'layer',
+          { x: '0', y: '0', width: '640', height: '480', camera: cam },
+          h('model', { src: glbPath, x: '160', y: '80', width: '320', height: '320' }),
+        ),
+      ),
+      { baseDir: tempDir, format: 'rgba' },
+    )
+    expect(studioOnly.report.issues).toEqual([])
+
+    const dualPass = await renderLayer(
+      h(
+        'layer',
+        { width: '640', height: '480', background: '#0b1120' },
+        h(
+          'layer',
+          { x: '0', y: '0', width: '640', height: '480', camera: cam },
+          h('model', { src: glbPath, x: '160', y: '80', width: '320', height: '320' }),
+        ),
+        h(
+          'layer',
+          { x: '0', y: '0', width: '640', height: '480', camera: cam, blend: 'screen' },
+          h('mask', {}, h('rect', { x: '320', y: '0', width: '320', height: '480' })),
+          h('model', { src: glbPath, x: '160', y: '80', width: '320', height: '320', fill: 'none', nurbs: 'all' }),
+        ),
+      ),
+      { baseDir: tempDir, format: 'rgba' },
+    )
+    expect(dualPass.report.issues).toEqual([])
+
+    let leftDiffs = 0
+    let rightBrightened = 0
+    let rightUnchangedStudio = 0
+    for (let y = 130; y < 350; y++) {
+      for (let x = 200; x < 440; x++) {
+        const off = (y * 640 + x) * 4
+        const dr = dualPass.rgba[off]! - studioOnly.rgba[off]!
+        const dg = dualPass.rgba[off + 1]! - studioOnly.rgba[off + 1]!
+        const db = dualPass.rgba[off + 2]! - studioOnly.rgba[off + 2]!
+        const delta = Math.abs(dr) + Math.abs(dg) + Math.abs(db)
+        if (x < 316) {
+          if (delta > 2) leftDiffs++
+        } else if (x > 324) {
+          const studioLuma = studioOnly.rgba[off]! + studioOnly.rgba[off + 1]! + studioOnly.rgba[off + 2]!
+          if (dr + dg + db > 25) rightBrightened++
+          else if (delta <= 2 && studioLuma > 120) rightUnchangedStudio++
+        }
+      }
+    }
+    // 左半屏严格保持纯 Studio PBR 材质；右半屏在线条间隙完整透出底层 Studio 明暗，且沿 NURBS 骨架线做 Screen 增亮
+    expect(leftDiffs).toBe(0)
+    expect(rightBrightened).toBeGreaterThan(120)
+    expect(rightUnchangedStudio).toBeGreaterThan(1200)
+  })
+
+  it('支持 src="assembly.glb#selector" 与 "#!selector" 在共享三维装配坐标系下选择性剖切外壳并保持内部芯轴完整', async () => {
+    const cam = 'fov 34, orbit 24 20, distance 900'
+
+    // 验证 #!housing 过滤后的 PlacedElement.anchors 仅包含归属 rotor 的锚点与芯轴自身包围盒锚点
+    const doc = create(
+      h(
+        'layer',
+        { width: '720', height: '540', camera: cam },
+        h('model', { id: 'housing', src: `${assemblyGlbPath}#housing`, x: '160', y: '90', width: '400', height: '360', 'clip-plane': 'z 0' }),
+        h('model', { id: 'core', src: `${assemblyGlbPath}#!housing`, x: '160', y: '90', width: '400', height: '360' }),
+      ),
+    )
+    expect(doc.issues).toEqual([])
+    const housingEl = doc.elements.find((e) => e.id === 'housing')
+    const coreEl = doc.elements.find((e) => e.id === 'core')
+    expect(housingEl?.anchors?.housing_rim).toBeDefined()
+    expect(housingEl?.anchors?.rotor_tip).toBeUndefined()
+    expect(coreEl?.anchors?.rotor_tip).toBeDefined()
+    expect(coreEl?.anchors?.housing_rim).toBeUndefined()
+    expect(coreEl?.anchors?.center).toBeDefined()
+
+    // 对照 1：未剖切完整装配体 -> 蓝色外壳完全包住内部金色叶轮，画面中不应露出金色芯轴
+    const uncutFull = await renderLayer(
+      h(
+        'layer',
+        { width: '720', height: '540', background: '#f8fafc' },
+        h(
+          'layer',
+          { x: '0', y: '0', width: '720', height: '540', camera: cam },
+          h('model', { src: assemblyGlbPath, x: '160', y: '90', width: '400', height: '360' }),
+        ),
+      ),
+      { baseDir: tempDir, format: 'rgba' },
+    )
+    expect(uncutFull.report.issues).toEqual([])
+
+    // 实验组：#housing 沿 z=0 剖切 + #!housing 保持 100% 完整不剖切 + 同坐标系现场引出标注
+    const selectiveCut = await renderLayer(
+      h(
+        'layer',
+        { width: '720', height: '540', background: '#f8fafc', 'min-font': 'print' },
+        h(
+          'layer',
+          { x: '0', y: '0', width: '720', height: '540', camera: cam },
+          h('model', {
+            id: 'housing',
+            src: `${assemblyGlbPath}#housing`,
+            x: '160',
+            y: '90',
+            width: '400',
+            height: '360',
+            'clip-plane': 'z 0',
+          }),
+          h('model', {
+            id: 'core',
+            src: `${assemblyGlbPath}#!housing`,
+            x: '160',
+            y: '90',
+            width: '400',
+            height: '360',
+          }),
+          h('cad-callout', {
+            target: '#housing:housing_rim',
+            label: '蓝色泵壳（Z=0 半剖）',
+            side: 'left',
+          }),
+          h('cad-callout', {
+            target: '#core:rotor_tip',
+            label: '金色叶轮芯轴（完整保留）',
+            side: 'right',
+          }),
+        ),
+      ),
+      { baseDir: tempDir, format: 'rgba' },
+    )
+    expect(selectiveCut.report.issues).toEqual([])
+
+    const countColors = (rgba: Uint8Array | Uint8ClampedArray) => {
+      let gold = 0
+      let blue = 0
+      for (let y = 140; y < 410; y++) {
+        for (let x = 220; x < 500; x++) {
+          const off = (y * 720 + x) * 4
+          const r = rgba[off]!
+          const g = rgba[off + 1]!
+          const b = rgba[off + 2]!
+          if (r > 150 && g > 105 && r - b > 65) gold++
+          if (b > 125 && b - r > 45) blue++
+        }
+      }
+      return { gold, blue }
+    }
+
+    const beforeStats = countColors(uncutFull.rgba)
+    const afterStats = countColors(selectiveCut.rgba)
+    // 未剖切时金色叶轮被蓝色外壳完全遮挡；选择性剖切 #housing 后，蓝色后半壳与完整的金色内部芯轴同时清晰可见！
+    expect(beforeStats.blue).toBeGreaterThan(4000)
+    expect(beforeStats.gold).toBe(0)
+    expect(afterStats.blue).toBeGreaterThan(1500)
+    expect(afterStats.gold).toBeGreaterThan(1200)
   })
 })
