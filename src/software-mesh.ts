@@ -1345,6 +1345,102 @@ type CadOverlayPass = {
   sectionCaps: SectionCapGroup[]
 }
 
+/** 计算所有 Ceros NURBS 矢量叠加层（含高出实体底盘包围盒的自由空间曲线、控制网、中心线与剖切边界）投影后的 2D 屏幕包围盒。 */
+function nurbsOverlayBounds(
+  cadOverlays: CadOverlayPass | undefined,
+  layer: LayerLayoutNode,
+  perspective: Perspective,
+  clip: RasterRect,
+): RasterRect | null {
+  if (!cadOverlays) return null
+  const px = layer.width / 2 + (layer.vanishX ?? 0)
+  const py = layer.height / 2 + (layer.vanishY ?? 0)
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+
+  const visitPoint = (
+    toLayer: number[],
+    originX: number,
+    originY: number,
+    x: number,
+    y: number,
+    z: number,
+  ) => {
+    const cam = transformPoint(toLayer, originX, originY, x, y, z)
+    if (behindCamera(cam.z, perspective)) return
+    const q = project(px, py, perspective, cam)
+    if (!q || !Number.isFinite(q.x) || !Number.isFinite(q.y)) return
+    if (q.x < minX) minX = q.x
+    if (q.y < minY) minY = q.y
+    if (q.x > maxX) maxX = q.x
+    if (q.y > maxY) maxY = q.y
+  }
+
+  const visitFlat = (
+    flat: Float32Array | number[] | undefined,
+    stride: number,
+    toLayer: number[],
+    originX: number,
+    originY: number,
+  ) => {
+    if (!flat) return
+    for (let i = 0; i + 2 < flat.length; i += stride) {
+      visitPoint(toLayer, originX, originY, flat[i]!, flat[i + 1]!, flat[i + 2]!)
+    }
+  }
+
+  const visitCtrlPts = (
+    pts: ReadonlyArray<[number, number, number, number]> | undefined,
+    toLayer: number[],
+    originX: number,
+    originY: number,
+  ) => {
+    if (!pts) return
+    for (const cp of pts) {
+      visitPoint(toLayer, originX, originY, cp[0], cp[1], cp[2])
+    }
+  }
+
+  for (const job of cadOverlays.nurbsJobs) {
+    const { ceros, cerosScene, toLayer, originX, originY } = job
+    if (cerosScene) {
+      for (const fc of cerosScene.freeCurves) {
+        visitFlat(fc.pts, 3, toLayer, originX, originY)
+        visitFlat(fc.controlCage, 3, toLayer, originX, originY)
+        visitCtrlPts(fc.controlPoints, toLayer, originX, originY)
+      }
+    }
+    if (ceros) {
+      for (const e of ceros.edges) visitFlat(e.pts, 3, toLayer, originX, originY)
+      for (const uv of ceros.uvCurves) visitFlat(uv, 3, toLayer, originX, originY)
+      for (const cage of ceros.controlCages) visitFlat(cage, 3, toLayer, originX, originY)
+      visitCtrlPts(ceros.controlPoints, toLayer, originX, originY)
+      for (const cl of ceros.centerlines) {
+        visitPoint(toLayer, originX, originY, cl.a[0], cl.a[1], cl.a[2])
+        visitPoint(toLayer, originX, originY, cl.b[0], cl.b[1], cl.b[2])
+      }
+    }
+  }
+
+  for (const group of cadOverlays.sectionCaps) {
+    for (const seg of group.segments) {
+      visitPoint(group.toLayer, group.originX, group.originY, seg.ax, seg.ay, seg.az)
+      visitPoint(group.toLayer, group.originX, group.originY, seg.bx, seg.by, seg.bz)
+    }
+  }
+
+  if (!Number.isFinite(minX)) return null
+  const pad = 14
+  const x0 = Math.max(clip.x, Math.floor(minX - pad))
+  const y0 = Math.max(clip.y, Math.floor(minY - pad))
+  const x1 = Math.min(clip.x + clip.width, Math.ceil(maxX + pad))
+  const y1 = Math.min(clip.y + clip.height, Math.ceil(maxY + pad))
+  if (x1 <= x0 || y1 <= y0) return null
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+}
+
 /** Fill is native. Stroke geometry still uses paintMeshLines so canvas dashes match. */
 function paintNativeLines(
   batches: Batch[],
@@ -1359,27 +1455,77 @@ function paintNativeLines(
   const frame = rasterizeNative(batches, layer, perspective, scale, samplesRequested, clip, grounds, true)
   const pw = frame.hiWidth ?? 0
   const ph = frame.hiHeight ?? 0
-  if (!(pw > 0) || !(ph > 0) || !frame.pixels || !frame.depth || !frame.owners) return emptyMeshFrame()
-  const originX = frame.x
-  const originY = frame.y
-  const viewW = frame.viewW ?? frame.width
-  const viewH = frame.viewH ?? frame.height
-  const base = Math.max(scale, 1e-3)
-  const outW = Math.max(1, Math.round(viewW * base))
-  const outH = Math.max(1, Math.round(viewH * base))
-  const authored = batches.map(authoredVerts)
-  const color = frame.pixels instanceof Uint8ClampedArray ? frame.pixels : new Uint8ClampedArray(frame.pixels)
-  const depth = frame.depth instanceof Float32Array ? frame.depth : new Float32Array(frame.depth)
-  const owners = frame.owners instanceof Int16Array ? frame.owners : new Int16Array(frame.owners)
-  const stroked = batches.some((batch) => batch.lines)
+  const hasFill = pw > 0 && ph > 0 && Boolean(frame.pixels && frame.depth && frame.owners)
   const hasCadOverlays =
     cadOverlays != null &&
     (cadOverlays.nurbsJobs.length > 0 ||
       cadOverlays.sectionCaps.length > 0 ||
       cadOverlays.grounds.some((g) => g.node.grid != null || g.node.axes === true))
+  const overlayRect = hasCadOverlays ? nurbsOverlayBounds(cadOverlays, layer, perspective, clip) : null
+  if (!hasFill && !overlayRect) return emptyMeshFrame()
+
+  const base = Math.max(scale, 1e-3)
+  const frameViewW = frame.viewW ?? frame.width
+  const frameViewH = frame.viewH ?? frame.height
+  const needsExpand =
+    !hasFill ||
+    (overlayRect != null &&
+      (overlayRect.x < frame.x - 0.5 ||
+        overlayRect.y < frame.y - 0.5 ||
+        overlayRect.x + overlayRect.width > frame.x + frameViewW + 0.5 ||
+        overlayRect.y + overlayRect.height > frame.y + frameViewH + 0.5))
+
+  let originX = frame.x
+  let originY = frame.y
+  let viewW = frameViewW
+  let viewH = frameViewH
+  const stroked = batches.some((batch) => batch.lines)
+  const authored = hasFill ? batches.map(authoredVerts) : []
+  const color = hasFill
+    ? (frame.pixels instanceof Uint8ClampedArray ? frame.pixels : new Uint8ClampedArray(frame.pixels!))
+    : new Uint8ClampedArray(0)
+  const depth = hasFill
+    ? (frame.depth instanceof Float32Array ? frame.depth : new Float32Array(frame.depth!))
+    : new Float32Array(0)
+  const owners = hasFill
+    ? (frame.owners instanceof Int16Array ? frame.owners : new Int16Array(frame.owners!))
+    : new Int16Array(0)
   const hiColor = color
-  const canvas = pw >= outW && ph >= outH ? resolveColor(color, pw, ph, outW, outH) : resolveColor(color, pw, ph, pw, ph)
-  if (stroked || hasCadOverlays) {
+
+  let canvas: Canvas
+  if (!needsExpand) {
+    const outW = Math.max(1, Math.round(frameViewW * base))
+    const outH = Math.max(1, Math.round(frameViewH * base))
+    canvas = pw >= outW && ph >= outH ? resolveColor(color, pw, ph, outW, outH) : resolveColor(color, pw, ph, pw, ph)
+  } else {
+    const uX0 = Math.max(clip.x, Math.floor(Math.min(hasFill ? frame.x : Infinity, overlayRect ? overlayRect.x : Infinity)))
+    const uY0 = Math.max(clip.y, Math.floor(Math.min(hasFill ? frame.y : Infinity, overlayRect ? overlayRect.y : Infinity)))
+    const uX1 = Math.min(
+      clip.x + clip.width,
+      Math.ceil(Math.max(hasFill ? frame.x + frameViewW : -Infinity, overlayRect ? overlayRect.x + overlayRect.width : -Infinity)),
+    )
+    const uY1 = Math.min(
+      clip.y + clip.height,
+      Math.ceil(Math.max(hasFill ? frame.y + frameViewH : -Infinity, overlayRect ? overlayRect.y + overlayRect.height : -Infinity)),
+    )
+    if (uX1 <= uX0 || uY1 <= uY0) return emptyMeshFrame()
+    originX = uX0
+    originY = uY0
+    viewW = uX1 - uX0
+    viewH = uY1 - uY0
+    canvas = createCanvas(Math.max(1, Math.round(viewW * base)), Math.max(1, Math.round(viewH * base)))
+    if (hasFill) {
+      const fillOutW = Math.max(1, Math.round(frameViewW * base))
+      const fillOutH = Math.max(1, Math.round(frameViewH * base))
+      const fillCanvas =
+        pw >= fillOutW && ph >= fillOutH
+          ? resolveColor(color, pw, ph, fillOutW, fillOutH)
+          : resolveColor(color, pw, ph, pw, ph)
+      canvas.getContext('2d').drawImage(fillCanvas, Math.round((frame.x - originX) * base), Math.round((frame.y - originY) * base))
+    }
+  }
+
+  if ((stroked && hasFill) || hasCadOverlays) {
     // Fill Pass and Vector Line Pass are decoupled: query the full high-res
     // (2×/4×) depth & owners buffer for sub-pixel visibility, draw cleaned
     // vector polylines onto an independent transparent Skia canvas with
@@ -1390,22 +1536,46 @@ function paintNativeLines(
       canvas: lineLayer,
       depth,
       owners,
-      pw,
-      ph,
+      pw: hasFill ? pw : 0,
+      ph: hasFill ? ph : 0,
       layer,
       perspective,
       originX,
       originY,
       viewW: canvas.width / base,
       viewH: canvas.height / base,
+      depthOriginX: hasFill ? frame.x : 0,
+      depthOriginY: hasFill ? frame.y : 0,
+      depthViewW: hasFill ? frameViewW : 1,
+      depthViewH: hasFill ? frameViewH : 1,
       transformPoint,
       transformNormal,
     }
-    if (cadOverlays) {
+    if (cadOverlays && hasFill) {
       paintGroundGridAndAxes(lctx, cadOverlays.grounds, hctx)
     }
-    if (stroked) {
-      paintMeshLines(lineLayer, batches, authored, depth, owners, pw, ph, layer, perspective, originX, originY, canvas.width / base, canvas.height / base)
+    if (stroked && hasFill) {
+      const strokeLayer = needsExpand
+        ? createCanvas(Math.max(1, Math.round(frameViewW * base)), Math.max(1, Math.round(frameViewH * base)))
+        : lineLayer
+      paintMeshLines(
+        strokeLayer,
+        batches,
+        authored,
+        depth,
+        owners,
+        pw,
+        ph,
+        layer,
+        perspective,
+        hasFill ? frame.x : originX,
+        hasFill ? frame.y : originY,
+        needsExpand ? frameViewW : canvas.width / base,
+        needsExpand ? frameViewH : canvas.height / base,
+      )
+      if (needsExpand) {
+        lctx.drawImage(strokeLayer, Math.round((frame.x - originX) * base), Math.round((frame.y - originY) * base))
+      }
     }
     if (cadOverlays) {
       paintNurbsOverlays(lctx, cadOverlays.nurbsJobs, hctx)
@@ -1415,7 +1585,7 @@ function paintNativeLines(
   }
   const plain: MeshFrame = { canvas, x: originX, y: originY, width: canvas.width / base, height: canvas.height / base }
   const dof = layer.dof
-  if (!dof || typeof perspective !== 'number') return plain
+  if (!dof || typeof perspective !== 'number' || !hasFill || needsExpand) return plain
   const dw = canvas.width
   const dh = canvas.height
   const sampled = downsampleSurface(hiColor, depth, owners, pw, ph, dw, dh)

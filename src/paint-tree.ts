@@ -330,6 +330,13 @@ export function packPaintTree(doc: LayerDocument, options: PackOptions): PackedP
           delete out.vanishY
           out.children = [meshCarrier, ...hudKids.map((child) => packNode(child, true))]
         }
+      } else if (node.kind === 'layer' && ownsMeshScene(node)) {
+        delete out.perspective
+        delete out.vanishX
+        delete out.vanishY
+        out.children = node.children
+          .filter((child) => child.kind !== 'mesh' && child.kind !== 'ground')
+          .map((child) => packNode(child, true))
       } else {
         out.children = node.children.map((child) => packNode(child, skipMesh))
       }

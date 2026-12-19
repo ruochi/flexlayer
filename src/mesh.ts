@@ -210,6 +210,23 @@ export function renderMeshLayer(
 ): MeshFrame | null {
   const scene = gather(layer)
   if (!scene) return null
+  const invisibleAnchorOnly =
+    scene.grounds.length === 0 &&
+    scene.planes.length === 0 &&
+    layer.dof == null &&
+    !layer.nurbs &&
+    !layer.surface &&
+    !layer.clipPlane &&
+    scene.meshes.length > 0 &&
+    scene.meshes.every(
+      (m) =>
+        (m.node.fill === 'none' || m.node.fill === 'transparent') &&
+        (!m.node.stroke || m.node.stroke === 'none') &&
+        !m.node.clipPlane &&
+        !m.node.nurbs &&
+        !m.node.surface,
+    )
+  if (invisibleAnchorOnly) return null
   const samples = meshSampleCount(options?.samples)
   const clip = options?.clip ?? { x: 0, y: 0, width: layer.width, height: layer.height }
   const limit = meshCacheLimit(options?.cacheBytes)

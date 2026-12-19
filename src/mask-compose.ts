@@ -54,25 +54,79 @@ function featherAlpha(canvas: Canvas, radius: number) {
 }
 
 function boxBlur(alpha: Uint8ClampedArray, width: number, height: number, radius: number): Uint8ClampedArray {
-  const tmp = new Float32Array(alpha.length)
+  const tmp = new Int32Array(alpha.length)
   const out = new Uint8ClampedArray(alpha.length)
   const div = radius * 2 + 1
+  const r1 = radius + 1
   for (let y = 0; y < height; y++) {
+    const row = y * width
     let sum = 0
-    for (let k = -radius; k <= radius; k++) sum += alpha[y * width + Math.min(width - 1, Math.max(0, k))]!
-    for (let x = 0; x < width; x++) {
-      tmp[y * width + x] = sum / div
-      sum -= alpha[y * width + Math.min(width - 1, Math.max(0, x - radius))]!
-      sum += alpha[y * width + Math.min(width - 1, Math.max(0, x + radius + 1))]!
+    for (let k = -radius; k <= radius; k++) {
+      const cx = k < 0 ? 0 : k >= width ? width - 1 : k
+      sum += alpha[row + cx]!
+    }
+    if (width > div) {
+      for (let x = 0; x < r1; x++) {
+        tmp[row + x] = sum
+        const sx = x - radius
+        sum -= alpha[row + (sx < 0 ? 0 : sx)]!
+        sum += alpha[row + x + r1]!
+      }
+      const midEnd = width - r1
+      for (let x = r1; x < midEnd; x++) {
+        tmp[row + x] = sum
+        sum += alpha[row + x + r1]! - alpha[row + x - radius]!
+      }
+      for (let x = midEnd; x < width; x++) {
+        tmp[row + x] = sum
+        sum -= alpha[row + x - radius]!
+        const ex = x + r1
+        sum += alpha[row + (ex >= width ? width - 1 : ex)]!
+      }
+    } else {
+      for (let x = 0; x < width; x++) {
+        tmp[row + x] = sum
+        const sx = x - radius
+        const ex = x + r1
+        sum -= alpha[row + (sx < 0 ? 0 : sx)]!
+        sum += alpha[row + (ex >= width ? width - 1 : ex)]!
+      }
     }
   }
+  const div2 = div * div
+  const roundBias = Math.floor(div2 / 2)
   for (let x = 0; x < width; x++) {
     let sum = 0
-    for (let k = -radius; k <= radius; k++) sum += tmp[Math.min(height - 1, Math.max(0, k)) * width + x]!
-    for (let y = 0; y < height; y++) {
-      out[y * width + x] = Math.round(sum / div)
-      sum -= tmp[Math.min(height - 1, Math.max(0, y - radius)) * width + x]!
-      sum += tmp[Math.min(height - 1, Math.max(0, y + radius + 1)) * width + x]!
+    for (let k = -radius; k <= radius; k++) {
+      const cy = k < 0 ? 0 : k >= height ? height - 1 : k
+      sum += tmp[cy * width + x]!
+    }
+    if (height > div) {
+      for (let y = 0; y < r1; y++) {
+        out[y * width + x] = Math.floor((sum + roundBias) / div2)
+        const sy = y - radius
+        sum -= tmp[(sy < 0 ? 0 : sy) * width + x]!
+        sum += tmp[(y + r1) * width + x]!
+      }
+      const midEnd = height - r1
+      for (let y = r1; y < midEnd; y++) {
+        out[y * width + x] = Math.floor((sum + roundBias) / div2)
+        sum += tmp[(y + r1) * width + x]! - tmp[(y - radius) * width + x]!
+      }
+      for (let y = midEnd; y < height; y++) {
+        out[y * width + x] = Math.floor((sum + roundBias) / div2)
+        sum -= tmp[(y - radius) * width + x]!
+        const ey = y + r1
+        sum += tmp[(ey >= height ? height - 1 : ey) * width + x]!
+      }
+    } else {
+      for (let y = 0; y < height; y++) {
+        out[y * width + x] = Math.floor((sum + roundBias) / div2)
+        const sy = y - radius
+        const ey = y + r1
+        sum -= tmp[(sy < 0 ? 0 : sy) * width + x]!
+        sum += tmp[(ey >= height ? height - 1 : ey) * width + x]!
+      }
     }
   }
   return out

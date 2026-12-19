@@ -1221,7 +1221,7 @@ function truncatePolylineByGrow(pts: Float32Array, grow: number): Float32Array |
   return out.length >= 6 ? Float32Array.from(out) : null
 }
 
-/** 把散落的剖切面有向交线段拼接成闭合多边形环（含薄壁圆管内外双环，供 evenodd 镂空剖面斜线使用）。 */
+/** 把散落的剖切面交线段拼接成闭合多边形环（含薄壁壳内外双环，兼容未焊接 B-Rep 接缝微隙，消除跨帧闪烁）。 */
 function stitchCutLoops(segments: CutSegment3D[]): Array<Array<[number, number, number]>> {
   if (segments.length < 3) return []
   let minX = Infinity, minY = Infinity, minZ = Infinity
@@ -1235,65 +1235,154 @@ function stitchCutLoops(segments: CutSegment3D[]): Array<Array<[number, number, 
     maxZ = Math.max(maxZ, s.az, s.bz)
   }
   const diag = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) || 1
-  const invTol = 1 / Math.max(diag * 2e-4, 1e-5)
-  const keyOf = (x: number, y: number, z: number) =>
-    `${Math.round(x * invTol)},${Math.round(y * invTol)},${Math.round(z * invTol)}`
+  const minSegLen2 = (diag * 1e-6) ** 2
+  const segs: CutSegment3D[] = []
+  for (const s of segments) {
+    const dx = s.bx - s.ax
+    const dy = s.by - s.ay
+    const dz = s.bz - s.az
+    if (dx * dx + dy * dy + dz * dz >= minSegLen2) segs.push(s)
+  }
+  if (segs.length < 3) return []
 
-  const verts: Array<[number, number, number]> = []
-  const idMap = new Map<string, number>()
-  const vertId = (x: number, y: number, z: number) => {
-    const k = keyOf(x, y, z)
-    let id = idMap.get(k)
-    if (id === undefined) {
-      id = verts.length
-      verts.push([x, y, z])
-      idMap.set(k, id)
+  // 两阶段精确欧氏距离定向链式拼接 + 未焊接 B-Rep 接缝桥接，彻底移除 Math.round 哈希格点边界抖动
+  const tightTol = Math.max(diag * 1.5e-3, 1e-5)
+  const tightTol2 = tightTol * tightTol
+  const bridgeTol = Math.max(diag * 3.0e-2, 1e-4)
+  const bridgeTol2 = bridgeTol * bridgeTol
+  const selfCloseTol = Math.max(diag * 0.08, 1e-4)
+  const selfCloseTol2 = selfCloseTol * selfCloseTol
+
+  const dist2 = (p: [number, number, number], x: number, y: number, z: number) => {
+    const dx = p[0] - x
+    const dy = p[1] - y
+    const dz = p[2] - z
+    return dx * dx + dy * dy + dz * dz
+  }
+
+  const used = new Uint8Array(segs.length)
+  const findBest = (
+    tip: [number, number, number],
+    maxD2: number,
+    forward: boolean,
+  ): { idx: number; flip: boolean; d2: number; directed: boolean } | null => {
+    let bestDirIdx = -1
+    let bestDirFlip = false
+    let bestDirD2 = maxD2
+    let bestAnyIdx = -1
+    let bestAnyFlip = false
+    let bestAnyD2 = maxD2
+
+    for (let j = 0; j < segs.length; j++) {
+      if (used[j]) continue
+      const s = segs[j]!
+      const da = dist2(tip, s.ax, s.ay, s.az)
+      const db = dist2(tip, s.bx, s.by, s.bz)
+      // forward 延伸优先连接 s.a -> s.b；backward 延伸优先连接 s.b -> s.a
+      if (forward) {
+        if (da <= bestDirD2) {
+          bestDirD2 = da
+          bestDirIdx = j
+          bestDirFlip = false
+        }
+        if (db <= bestAnyD2) {
+          bestAnyD2 = db
+          bestAnyIdx = j
+          bestAnyFlip = true
+        }
+      } else {
+        if (db <= bestDirD2) {
+          bestDirD2 = db
+          bestDirIdx = j
+          bestDirFlip = false
+        }
+        if (da <= bestAnyD2) {
+          bestAnyD2 = da
+          bestAnyIdx = j
+          bestAnyFlip = true
+        }
+      }
     }
-    return id
-  }
 
-  const edges: Array<{ a: number; b: number; used: boolean }> = []
-  const adj = new Map<number, number[]>()
-  const pushAdj = (v: number, ei: number) => {
-    const list = adj.get(v)
-    if (list) list.push(ei)
-    else adj.set(v, [ei])
-  }
-
-  for (const seg of segments) {
-    const a = vertId(seg.ax, seg.ay, seg.az)
-    const b = vertId(seg.bx, seg.by, seg.bz)
-    if (a === b) continue
-    const ei = edges.length
-    edges.push({ a, b, used: false })
-    pushAdj(a, ei)
-    pushAdj(b, ei)
+    if (bestDirIdx >= 0) {
+      return { idx: bestDirIdx, flip: bestDirFlip, d2: bestDirD2, directed: true }
+    }
+    if (bestAnyIdx >= 0) {
+      return { idx: bestAnyIdx, flip: bestAnyFlip, d2: bestAnyD2, directed: false }
+    }
+    return null
   }
 
   const loops: Array<Array<[number, number, number]>> = []
-  for (let i = 0; i < edges.length; i++) {
-    const startEdge = edges[i]!
-    if (startEdge.used) continue
-    startEdge.used = true
-    const chain = [startEdge.a, startEdge.b]
+  for (let i = 0; i < segs.length; i++) {
+    if (used[i]) continue
+    used[i] = 1
+    const s0 = segs[i]!
+    const chain: Array<[number, number, number]> = [
+      [s0.ax, s0.ay, s0.az],
+      [s0.bx, s0.by, s0.bz],
+    ]
     let closed = false
-    while (chain.length < edges.length + 3) {
+
+    while (chain.length < segs.length + 3) {
+      const start = chain[0]!
       const tip = chain[chain.length - 1]!
-      const candidates = adj.get(tip)
-      if (!candidates) break
-      const nextEi = candidates.find((ei) => !edges[ei]!.used)
-      if (nextEi === undefined) break
-      const e = edges[nextEi]!
-      e.used = true
-      const nextV = e.a === tip ? e.b : e.a
-      if (nextV === chain[0]) {
+      const closeD2 = dist2(tip, start[0], start[1], start[2])
+
+      // 阶段 1：优先紧容差向前延伸（同向优先，避免跳到相邻内壁）
+      const fwdTight = findBest(tip, tightTol2, true)
+      if (fwdTight && !(chain.length >= 3 && closeD2 <= tightTol2 && closeD2 <= fwdTight.d2)) {
+        used[fwdTight.idx] = 1
+        const s = segs[fwdTight.idx]!
+        chain.push(fwdTight.flip ? [s.ax, s.ay, s.az] : [s.bx, s.by, s.bz])
+        continue
+      }
+      if (chain.length >= 3 && closeD2 <= tightTol2) {
         closed = true
         break
       }
-      chain.push(nextV)
+
+      // 阶段 1b：前向遇到断点时先从起点反向用紧容差拼接
+      const bwdTight = findBest(start, tightTol2, false)
+      if (bwdTight) {
+        used[bwdTight.idx] = 1
+        const s = segs[bwdTight.idx]!
+        chain.unshift(bwdTight.flip ? [s.bx, s.by, s.bz] : [s.ax, s.ay, s.az])
+        continue
+      }
+
+      // 阶段 2：宽容差桥接未焊接 B-Rep 裁剪面之间的微隙（优先定向续接或闭环）
+      const fwdBridge = findBest(tip, bridgeTol2, true)
+      const bwdBridge = findBest(start, bridgeTol2, false)
+      if (chain.length >= 3 && closeD2 <= bridgeTol2) {
+        const bestStep = Math.min(fwdBridge?.d2 ?? Infinity, bwdBridge?.d2 ?? Infinity)
+        if (closeD2 <= bestStep) {
+          closed = true
+          break
+        }
+      }
+      if (fwdBridge && (!bwdBridge || (fwdBridge.directed === bwdBridge.directed ? fwdBridge.d2 <= bwdBridge.d2 : fwdBridge.directed))) {
+        used[fwdBridge.idx] = 1
+        const s = segs[fwdBridge.idx]!
+        chain.push(fwdBridge.flip ? [s.ax, s.ay, s.az] : [s.bx, s.by, s.bz])
+        continue
+      }
+      if (bwdBridge) {
+        used[bwdBridge.idx] = 1
+        const s = segs[bwdBridge.idx]!
+        chain.unshift(bwdBridge.flip ? [s.bx, s.by, s.bz] : [s.ax, s.ay, s.az])
+        continue
+      }
+
+      // 阶段 3：兜底自闭环（避免长链因末尾单条裁剪面缝隙导致整环剖面斜线瞬间消失）
+      if (chain.length >= 8 && closeD2 <= selfCloseTol2) {
+        closed = true
+      }
+      break
     }
+
     if (closed && chain.length >= 3) {
-      loops.push(chain.map((vid) => verts[vid]!))
+      loops.push(chain)
     }
   }
   return loops
@@ -1330,6 +1419,11 @@ export type HiDepthContext = {
   originY: number
   viewW: number
   viewH: number
+  /** 深度缓冲覆盖的视图窗口（当矢量画布因自由空间曲线向外扩宽时，与 canvas 窗口分离以保持亚像素对齐）。 */
+  depthOriginX?: number
+  depthOriginY?: number
+  depthViewW?: number
+  depthViewH?: number
   transformPoint: TransformPointFn
   transformNormal: TransformNormalFn
 }
@@ -1352,8 +1446,12 @@ function projectCameraSpaceToCanvas(
   const scaleY = hctx.canvas.height / Math.max(hctx.viewH, 1e-3)
   const cx = (q.x - hctx.originX) * scaleX
   const cy = (q.y - hctx.originY) * scaleY
-  const hx = Math.round((cx * hctx.pw) / Math.max(1, hctx.canvas.width))
-  const hy = Math.round((cy * hctx.ph) / Math.max(1, hctx.canvas.height))
+  const dOriginX = hctx.depthOriginX ?? hctx.originX
+  const dOriginY = hctx.depthOriginY ?? hctx.originY
+  const dViewW = hctx.depthViewW ?? hctx.viewW
+  const dViewH = hctx.depthViewH ?? hctx.viewH
+  const hx = hctx.pw > 0 ? Math.round(((q.x - dOriginX) / Math.max(dViewW, 1e-3)) * hctx.pw) : -1
+  const hy = hctx.ph > 0 ? Math.round(((q.y - dOriginY) / Math.max(dViewH, 1e-3)) * hctx.ph) : -1
   return { cx, cy, hx, hy, z: p.z }
 }
 
@@ -1649,19 +1747,17 @@ export function paintSectionCaps(
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
       for (const loop of loops) {
         const spts: Array<{ x: number; y: number }> = []
-        let visHits = 0
         for (const pt of loop) {
           const cam = hctx.transformPoint(group.toLayer, group.originX, group.originY, pt[0], pt[1], pt[2])
           const pr = projectCameraSpaceToCanvas(cam, hctx)
           if (!pr) continue
           spts.push({ x: pr.cx, y: pr.cy })
-          if (isCameraPointVisible(cam, hctx, group.owner, 3.2)) visHits++
           minX = Math.min(minX, pr.cx)
           minY = Math.min(minY, pr.cy)
           maxX = Math.max(maxX, pr.cx)
           maxY = Math.max(maxY, pr.cy)
         }
-        if (spts.length >= 3 && visHits > 0) screenLoops.push(spts)
+        if (spts.length >= 3) screenLoops.push(spts)
       }
 
       if (screenLoops.length > 0 && Number.isFinite(minX)) {
@@ -1692,7 +1788,7 @@ export function paintSectionCaps(
           if (group.plane.hatch) {
             pctx.clip('evenodd')
             const span = Math.max(maxX - minX, maxY - minY) + 32 * scale
-            const step = Math.max(5.5 * scale, 7 * scale)
+            const step = 5.5 * scale
             // 相邻零件交替 45° / 135° 斜线（机械制图装配剖面标准！）
             const flip = groupIdx % 2 === 1
             pctx.beginPath()
@@ -1705,8 +1801,8 @@ export function paintSectionCaps(
                 pctx.lineTo(minX + d, minY + span + 8 * scale)
               }
             }
-            pctx.lineWidth = 1.15 * scale
-            pctx.strokeStyle = `rgba(28,35,49,${(0.76 * alpha).toFixed(3)})`
+            pctx.lineWidth = 1.3 * scale
+            pctx.strokeStyle = `rgba(20,27,41,${(0.86 * alpha).toFixed(3)})`
             pctx.stroke()
           }
           pctx.restore()
@@ -1726,59 +1822,74 @@ export function paintSectionCaps(
           const py = hctx.layer.height / 2 + (hctx.layer.vanishY ?? 0)
           const scaleX = hctx.canvas.width / Math.max(hctx.viewW, 1e-3)
           const scaleY = hctx.canvas.height / Math.max(hctx.viewH, 1e-3)
-          const mapX = hctx.pw / Math.max(1, hctx.canvas.width)
-          const mapY = hctx.ph / Math.max(1, hctx.canvas.height)
+          const dOriginX = hctx.depthOriginX ?? hctx.originX
+          const dOriginY = hctx.depthOriginY ?? hctx.originY
+          const dViewW = hctx.depthViewW ?? hctx.viewW
+          const dViewH = hctx.depthViewH ?? hctx.viewH
+          const dMapX = hctx.pw / Math.max(dViewW, 1e-3)
+          const dMapY = hctx.ph / Math.max(dViewH, 1e-3)
           const parallel = hctx.perspective === 'parallel'
           const focal = typeof hctx.perspective === 'number' ? hctx.perspective : 0
           const baseDot = parallel ? 0 : nc.x * px + nc.y * py + nc.z * focal
 
+          const nzAbs = Math.max(0.06, Math.abs(nc.z))
+          const slopePad = Math.min(24, (Math.abs(nc.x) + Math.abs(nc.y)) / nzAbs)
+          const selfTol = Math.max(6.5, 3.2 + slopePad * 1.65)
           const img = pctx.getImageData(0, 0, bw, bh)
           const data = img.data
-          for (let ly = 0; ly < bh; ly++) {
-            const gy = by0 + ly
-            const qy = hctx.originY + (gy + 0.5) / scaleY
-            const hy0 = Math.max(0, Math.floor(gy * mapY))
-            const hy1 = Math.min(hctx.ph, Math.max(hy0 + 1, Math.ceil((gy + 1) * mapY)))
-            for (let lx = 0; lx < bw; lx++) {
-              const off = (ly * bw + lx) * 4
-              const a0 = data[off + 3]!
-              if (a0 === 0) continue
-              const gx = bx0 + lx
-              const qx = hctx.originX + (gx + 0.5) / scaleX
-              let zc: number | null = null
-              if (parallel) {
-                if (Math.abs(nc.z) > 1e-5) {
-                  zc = c0.z - (nc.x * (qx - c0.x) + nc.y * (qy - c0.y)) / nc.z
-                }
-              } else {
-                const rayDot = nc.x * (qx - px) + nc.y * (qy - py) - nc.z * focal
-                if (Math.abs(rayDot) > 1e-5) {
-                  const w = (dCam - baseDot) / rayDot
-                  zc = focal * (1 - w)
-                }
-              }
-              if (zc === null) continue
-              const hx0 = Math.max(0, Math.floor(gx * mapX))
-              const hx1 = Math.min(hctx.pw, Math.max(hx0 + 1, Math.ceil((gx + 1) * mapX)))
-              let vis = 0
-              let total = 0
-              for (let hy = hy0; hy < hy1; hy++) {
-                const row = hy * hctx.pw
-                for (let hx = hx0; hx < hx1; hx++) {
-                  total++
-                  const idx = row + hx
-                  const stored = hctx.depth[idx]!
-                  if (stored < -1e20) {
-                    vis++
-                    continue
+          if (hctx.pw > 0 && hctx.ph > 0) {
+            for (let ly = 0; ly < bh; ly++) {
+              const gy = by0 + ly
+              const qy = hctx.originY + (gy + 0.5) / scaleY
+              const rawHy0 = Math.floor((qy - dOriginY - 0.5 / scaleY) * dMapY)
+              const rawHy1 = Math.max(rawHy0 + 1, Math.ceil((qy - dOriginY + 0.5 / scaleY) * dMapY))
+              if (rawHy1 <= 0 || rawHy0 >= hctx.ph) continue
+              const hy0 = Math.max(0, rawHy0)
+              const hy1 = Math.min(hctx.ph, rawHy1)
+              for (let lx = 0; lx < bw; lx++) {
+                const off = (ly * bw + lx) * 4
+                const a0 = data[off + 3]!
+                if (a0 === 0) continue
+                const gx = bx0 + lx
+                const qx = hctx.originX + (gx + 0.5) / scaleX
+                const rawHx0 = Math.floor((qx - dOriginX - 0.5 / scaleX) * dMapX)
+                const rawHx1 = Math.max(rawHx0 + 1, Math.ceil((qx - dOriginX + 0.5 / scaleX) * dMapX))
+                if (rawHx1 <= 0 || rawHx0 >= hctx.pw) continue
+                let zc: number | null = null
+                if (parallel) {
+                  if (Math.abs(nc.z) > 1e-5) {
+                    zc = c0.z - (nc.x * (qx - c0.x) + nc.y * (qy - c0.y)) / nc.z
                   }
-                  const own = hctx.owners[idx]!
-                  const tol = group.owner !== 0 && own === group.owner ? 3.5 : 1.5
-                  if (zc >= stored - tol) vis++
+                } else {
+                  const rayDot = nc.x * (qx - px) + nc.y * (qy - py) - nc.z * focal
+                  if (Math.abs(rayDot) > 1e-5) {
+                    const w = (dCam - baseDot) / rayDot
+                    zc = focal * (1 - w)
+                  }
                 }
+                if (zc === null) continue
+                const hx0 = Math.max(0, rawHx0)
+                const hx1 = Math.min(hctx.pw, rawHx1)
+                let vis = 0
+                let total = 0
+                for (let hy = hy0; hy < hy1; hy++) {
+                  const row = hy * hctx.pw
+                  for (let hx = hx0; hx < hx1; hx++) {
+                    total++
+                    const idx = row + hx
+                    const stored = hctx.depth[idx]!
+                    if (stored < -1e20) {
+                      vis++
+                      continue
+                    }
+                    const own = hctx.owners[idx]!
+                    const tol = group.owner !== 0 && own === group.owner ? selfTol : 1.5
+                    if (zc >= stored - tol) vis++
+                  }
+                }
+                if (vis === 0) data[off + 3] = 0
+                else if (vis < total) data[off + 3] = Math.round((a0 * vis) / total)
               }
-              if (vis === 0) data[off + 3] = 0
-              else if (vis < total) data[off + 3] = Math.round((a0 * vis) / total)
             }
           }
           pctx.putImageData(img, 0, 0)

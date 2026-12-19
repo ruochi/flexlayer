@@ -787,4 +787,286 @@ describe('Ceros NURBS 工程图渲染与 3D↔2D 同坐标系标注', () => {
     expect(afterStats.blue).toBeGreaterThan(1500)
     expect(afterStats.gold).toBeGreaterThan(1200)
   })
+
+  it('薄壁多面 B-Rep 连续推进剖切 20 帧不丢剖面斜线封口', async () => {
+    // 构造带未焊接接缝微隙（0.4% 对角线）的薄壁空心壳体 GLB，模拟 Ceros 裁剪 B-Rep 导出特性
+    const pos: number[] = []
+    const nor: number[] = []
+    const idx: number[] = []
+    const segs = 28
+    const rOut = 0.09
+    const rIn = 0.072
+    const xLen = 0.22
+    const pushQuad = (
+      a: [number, number, number],
+      b: [number, number, number],
+      c: [number, number, number],
+      d: [number, number, number],
+      n: [number, number, number],
+    ) => {
+      const base = pos.length / 3
+      pos.push(...a, ...b, ...c, ...d)
+      nor.push(...n, ...n, ...n, ...n)
+      idx.push(base, base + 1, base + 2, base, base + 2, base + 3)
+    }
+    for (let i = 0; i < segs; i++) {
+      // 每隔 7 段故意引入微小未焊接接缝间隙，模拟未跨面缝合的裁剪曲面
+      const gap = i % 7 === 0 ? 0.0005 : 0
+      const a0 = (i / segs) * Math.PI * 2
+      const a1 = ((i + 1) / segs) * Math.PI * 2
+      const c0 = Math.cos(a0), s0 = Math.sin(a0)
+      const c1 = Math.cos(a1), s1 = Math.sin(a1)
+      // 外壁
+      pushQuad(
+        [-xLen / 2, rOut * c0 + gap, rOut * s0],
+        [xLen / 2, rOut * c0 + gap, rOut * s0],
+        [xLen / 2, rOut * c1, rOut * s1],
+        [-xLen / 2, rOut * c1, rOut * s1],
+        [0, c0, s0],
+      )
+      // 内壁（反向法向）
+      pushQuad(
+        [-xLen / 2, rIn * c1, rIn * s1],
+        [xLen / 2, rIn * c1, rIn * s1],
+        [xLen / 2, rIn * c0 + gap, rIn * s0],
+        [-xLen / 2, rIn * c0 + gap, rIn * s0],
+        [0, -c0, -s0],
+      )
+      // 左右端盖
+      pushQuad(
+        [xLen / 2, rIn * c0, rIn * s0],
+        [xLen / 2, rOut * c0, rOut * s0],
+        [xLen / 2, rOut * c1, rOut * s1],
+        [xLen / 2, rIn * c1, rIn * s1],
+        [1, 0, 0],
+      )
+      pushQuad(
+        [-xLen / 2, rIn * c1, rIn * s1],
+        [-xLen / 2, rOut * c1, rOut * s1],
+        [-xLen / 2, rOut * c0, rOut * s0],
+        [-xLen / 2, rIn * c0, rIn * s0],
+        [-1, 0, 0],
+      )
+    }
+    const posBuf = Buffer.alloc(pos.length * 4)
+    const norBuf = Buffer.alloc(nor.length * 4)
+    const idxBuf = Buffer.alloc(idx.length * 4)
+    pos.forEach((n, i) => posBuf.writeFloatLE(n, i * 4))
+    nor.forEach((n, i) => norBuf.writeFloatLE(n, i * 4))
+    idx.forEach((n, i) => idxBuf.writeUInt32LE(n, i * 4))
+    const bin = pad4(Buffer.concat([posBuf, norBuf, idxBuf]), 0)
+    const json = {
+      asset: { version: '2.0', generator: 'ceros-test' },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ mesh: 0, name: 'unwelded_shell' }],
+      materials: [{
+        pbrMetallicRoughness: { baseColorFactor: [0.95, 0.34, 0.14, 1], metallicFactor: 0.25, roughnessFactor: 0.35 },
+        doubleSided: true,
+      }],
+      meshes: [{
+        name: 'unwelded_shell',
+        primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 }],
+        extras: { ceros: { objectId: 'shell-1', name: 'unwelded_shell', kind: 'brep' } },
+      }],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: pos.length / 3, type: 'VEC3' },
+        { bufferView: 1, componentType: 5126, count: nor.length / 3, type: 'VEC3' },
+        { bufferView: 2, componentType: 5125, count: idx.length, type: 'SCALAR' },
+      ],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: posBuf.length },
+        { buffer: 0, byteOffset: posBuf.length, byteLength: norBuf.length },
+        { buffer: 0, byteOffset: posBuf.length + norBuf.length, byteLength: idxBuf.length },
+      ],
+      buffers: [{ byteLength: bin.length }],
+    }
+    const jsonBuf = pad4(Buffer.from(JSON.stringify(json)), 0x20)
+    const header = Buffer.alloc(12)
+    header.write('glTF', 0)
+    header.writeUInt32LE(2, 4)
+    header.writeUInt32LE(12 + 8 + jsonBuf.length + 8 + bin.length, 8)
+    const jh = Buffer.alloc(8)
+    jh.writeUInt32LE(jsonBuf.length, 0)
+    jh.writeUInt32LE(0x4e4f534a, 4)
+    const bh = Buffer.alloc(8)
+    bh.writeUInt32LE(bin.length, 0)
+    bh.writeUInt32LE(0x004e4942, 4)
+    const shellGlbPath = join(tempDir, 'unwelded-shell.glb')
+    writeFileSync(shellGlbPath, Buffer.concat([header, jh, jsonBuf, bh, bin]))
+
+    // 以接近掠射视角连续推进 20 帧 -x 剖切面（0.82 -> 0.44），每帧都必须稳定画出深色 45° 剖面斜线封口像素
+    const frameHatchCounts: number[] = []
+    for (let f = 0; f < 20; f++) {
+      const offset = 0.82 - (f / 19) * 0.38
+      const out = await renderLayer(
+        h(
+          'layer',
+          { width: '360', height: '270', background: '#f8fafc' },
+          h(
+            'layer',
+            { x: '0', y: '0', width: '360', height: '270', camera: `fov 33, orbit ${286 + f * 1.4} 22, distance 540` },
+            h('model', {
+              src: shellGlbPath,
+              x: '60',
+              y: '35',
+              width: '240',
+              height: '200',
+              'clip-plane': `-x ${offset.toFixed(4)}`,
+            }),
+          ),
+        ),
+        { baseDir: tempDir, format: 'rgba' },
+      )
+      expect(out.report.issues).toEqual([])
+      let darkHatchPx = 0
+      for (let i = 0; i < out.rgba.length; i += 4) {
+        const r = out.rgba[i]!
+        const g = out.rgba[i + 1]!
+        const b = out.rgba[i + 2]!
+        // 45° 剖面斜线像素为深炭灰（rgb ≈ 20,27,41），与亮橙外壳与纯白背景明显区分
+        if (r < 75 && g < 85 && b < 105 && r + g + b < 245) darkHatchPx++
+      }
+      frameHatchCounts.push(darkHatchPx)
+    }
+    const zeroFrames = frameHatchCounts.filter((n) => n < 40).length
+    expect(zeroFrames).toBe(0)
+  })
+
+  it('自由空间 NURBS 构造曲线高出实体底盘包围盒时完整绘制不被顶边截断', async () => {
+    // 构造仅有扁平底盘实体（y ∈ [-0.05, -0.042]）+ 高耸自由空间弓形曲线（最高到 y = +0.085）的 GLB
+    const pos: number[] = []
+    const nor: number[] = []
+    const idx: number[] = []
+    const x0 = -0.10, x1 = 0.10, y0 = -0.05, y1 = -0.042, z0 = -0.05, z1 = 0.05
+    const addFace = (
+      a: [number, number, number],
+      b: [number, number, number],
+      c: [number, number, number],
+      d: [number, number, number],
+      n: [number, number, number],
+    ) => {
+      const base = pos.length / 3
+      pos.push(...a, ...b, ...c, ...d)
+      nor.push(...n, ...n, ...n, ...n)
+      idx.push(base, base + 1, base + 2, base, base + 2, base + 3)
+    }
+    addFace([x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], [0, 1, 0])
+    addFace([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0, -1, 0])
+    addFace([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1])
+    addFace([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0, 0, -1])
+    addFace([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [1, 0, 0])
+    addFace([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1, 0, 0])
+
+    // 3 道高耸三阶样条弓形曲线（最高拱至 y = +0.085，远高出底盘顶面 y = -0.042）
+    const archCurves = [-0.05, 0, 0.05].map((xc, ci) => {
+      const pts: number[] = []
+      for (let i = 0; i <= 24; i++) {
+        const t = i / 24
+        const z = z0 + (z1 - z0) * t
+        const y = y1 + 0.125 * Math.sin(t * Math.PI)
+        pts.push(xc, y, z)
+      }
+      return { name: `arch_${ci}`, pts }
+    })
+
+    const posBuf = Buffer.alloc(pos.length * 4)
+    const norBuf = Buffer.alloc(nor.length * 4)
+    const idxBuf = Buffer.alloc(idx.length * 4)
+    pos.forEach((n, i) => posBuf.writeFloatLE(n, i * 4))
+    nor.forEach((n, i) => norBuf.writeFloatLE(n, i * 4))
+    idx.forEach((n, i) => idxBuf.writeUInt32LE(n, i * 4))
+    const bin = pad4(Buffer.concat([posBuf, norBuf, idxBuf]), 0)
+    const json = {
+      asset: { version: '2.0', generator: 'ceros-test' },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ mesh: 0, name: 'baseplate' }],
+      materials: [{ pbrMetallicRoughness: { baseColorFactor: [0.95, 0.96, 0.98, 1], metallicFactor: 0.2, roughnessFactor: 0.4 }, doubleSided: true }],
+      meshes: [{
+        name: 'baseplate',
+        primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 }],
+        extras: { ceros: { objectId: 'bp-1', name: 'baseplate', kind: 'brep' } },
+      }],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: pos.length / 3, type: 'VEC3' },
+        { bufferView: 1, componentType: 5126, count: nor.length / 3, type: 'VEC3' },
+        { bufferView: 2, componentType: 5125, count: idx.length, type: 'SCALAR' },
+      ],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: posBuf.length },
+        { buffer: 0, byteOffset: posBuf.length, byteLength: norBuf.length },
+        { buffer: 0, byteOffset: posBuf.length + norBuf.length, byteLength: idxBuf.length },
+      ],
+      buffers: [{ byteLength: bin.length }],
+      extras: {
+        ceros: {
+          version: 1,
+          unitToMeters: 0.001,
+          freeCurves: archCurves,
+          anchors: [],
+        },
+      },
+    }
+    const jsonBuf = pad4(Buffer.from(JSON.stringify(json)), 0x20)
+    const header = Buffer.alloc(12)
+    header.write('glTF', 0)
+    header.writeUInt32LE(2, 4)
+    header.writeUInt32LE(12 + 8 + jsonBuf.length + 8 + bin.length, 8)
+    const jh = Buffer.alloc(8)
+    jh.writeUInt32LE(jsonBuf.length, 0)
+    jh.writeUInt32LE(0x4e4f534a, 4)
+    const bh = Buffer.alloc(8)
+    bh.writeUInt32LE(bin.length, 0)
+    bh.writeUInt32LE(0x004e4942, 4)
+    const archGlbPath = join(tempDir, 'flat-plate-tall-arches.glb')
+    writeFileSync(archGlbPath, Buffer.concat([header, jh, jsonBuf, bh, bin]))
+
+    const W = 480
+    const H = 360
+    const out = await renderLayer(
+      h(
+        'layer',
+        { width: String(W), height: String(H), background: '#080B11' },
+        h(
+          'layer',
+          { x: '0', y: '0', width: String(W), height: String(H), camera: 'fov 33, orbit 38 18, distance 620', shading: 'technical', surface: 'blueprint', nurbs: 'all' },
+          h('model', { src: archGlbPath, x: '90', y: '70', width: '300', height: '240' }),
+        ),
+      ),
+      { baseDir: tempDir, format: 'rgba' },
+    )
+    expect(out.report.issues).toEqual([])
+
+    // 找到白色底盘实体顶边（高亮度像素最小 y）
+    let plateTopY = H
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const off = (y * W + x) * 4
+        const r = out.rgba[off]!
+        const g = out.rgba[off + 1]!
+        const b = out.rgba[off + 2]!
+        if (r > 200 && g > 200 && b > 200) {
+          plateTopY = y
+          break
+        }
+      }
+      if (plateTopY < H) break
+    }
+    expect(plateTopY).toBeGreaterThan(80)
+    expect(plateTopY).toBeLessThan(H - 60)
+
+    // 在底盘顶边上方至少 25px 处，必须仍能看到完整的青色自由空间弓形曲线像素！
+    let archAbovePlate = 0
+    for (let y = 0; y < plateTopY - 25; y++) {
+      for (let x = 0; x < W; x++) {
+        const off = (y * W + x) * 4
+        const r = out.rgba[off]!
+        const g = out.rgba[off + 1]!
+        const b = out.rgba[off + 2]!
+        if (b > 110 && b > r + 40) archAbovePlate++
+      }
+    }
+    expect(archAbovePlate).toBeGreaterThan(80)
+  })
 })
